@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PYTHONUTF8=1
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(cd "${SCRIPT_PATH}/.." && pwd)"
+CLI_PY=""
+
+if [[ -n "${MANGA_LOC_PYTHON:-}" && -x "${MANGA_LOC_PYTHON}" ]]; then
+  CLI_PY="${MANGA_LOC_PYTHON}"
+elif [[ -x "${SKILL_DIR}/.venv/bin/python" ]]; then
+  CLI_PY="${SKILL_DIR}/.venv/bin/python"
+elif [[ -f "${SKILL_DIR}/.python_path" ]]; then
+  CAND="$(tr -d '\r\n' < "${SKILL_DIR}/.python_path")"
+  if [[ -x "${CAND}" ]]; then
+    CLI_PY="${CAND}"
+  fi
+fi
+
+if [[ -n "${CLI_PY}" ]]; then
+  exec "${CLI_PY}" "${SKILL_DIR}/scripts/manga_loc_cli.py" "$@"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 "${SKILL_DIR}/scripts/manga_loc_cli.py" "$@"
+elif command -v python >/dev/null 2>&1; then
+  exec python "${SKILL_DIR}/scripts/manga_loc_cli.py" "$@"
+else
+  echo "[manga-loc] Python 3.10+ not found. Set MANGA_LOC_PYTHON or install Python 3." >&2
+  exit 1
+fi

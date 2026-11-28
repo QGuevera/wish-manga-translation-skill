@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "backend": "mtu",
+  "backend_repo": {
+    "name": "manga-translator-ui",
+    "url": "https://github.com/hgmzhn/manga-translator-ui.git",
+    "homepage": "https://github.com/hgmzhn/manga-translator-ui",
+    "license": "GPL-3.0",
+    "notes": "External vision backend invoked strictly via subprocess (not vendored in this repository)."
+  },
+  "models": [
+    {
+      "id": "mangalens",
+      "name": "MangaLens Bubble Segmentation",
+      "required": true,
+      "kind": "file",
+      "target_relpath": "models/detection/mangalens.pt",
+      "size_mb": 11.4,
+      "sha256": "4028152940f7c910f40192f46ede3b3f6c7129e5c76849c324d3564f8ac50198",
+      "upstream_repo": "https://huggingface.co/huyvux3005/manga109-segmentation-bubble",
+      "license": "Manga109-derived (check upstream HF card; non-commercial / academic restrictions may apply)",
+      "urls": {
+        "global": [
+          "https://huggingface.co/huyvux3005/manga109-segmentation-bubble/resolve/main/best.pt",
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/mangalens.pt"
+        ],
+        "cn": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/mangalens.pt",
+          "https://hf-mirror.com/huyvux3005/manga109-segmentation-bubble/resolve/main/best.pt"
+        ]
+      }
+    },
+    {
+      "id": "detect_default",
+      "name": "Default Text Detector (DBNet ResNet34)",
+      "required": true,
+      "kind": "file",
+      "target_relpath": "models/detection/detect-20241225.ckpt",
+      "size_mb": 294.1,
+      "sha256": "67ce1c4ed4793860f038c71189ba9630a7756f7683b1ee5afb69ca0687dc502e",
+      "upstream_repo": "https://github.com/zyddnys/manga-image-translator/releases/tag/beta-0.3",
+      "license": "GPL-3.0 (manga-image-translator)",
+      "urls": {
+        "global": [
+          "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/detect-20241225.ckpt",
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/detect-20241225.ckpt"
+        ],
+        "cn": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/detect-20241225.ckpt",
+          "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/detect-20241225.ckpt"
+        ]
+      }
+    },
+    {
+      "id": "ysgyolo",
+      "name": "YSG YOLO OBB Auxiliary Text Detector",
+      "required": true,
+      "kind": "file",
+      "target_relpath": "models/detection/ysgyolo_yolo26_2.0.pt",
+      "size_mb": 14.9,
+      "sha256": "889347d65c8636dd188a8ed4f312b29658543faaa69016b5958ddf0559980e22",
+      "upstream_repo": "https://github.com/lhj5426/YSG",
+      "license": "See upstream YSG repository & Ultralytics AGPL-3.0 terms",
+      "urls": {
+        "global": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/ysgyolo_yolo26_2.0.pt"
+        ],
+        "cn": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/ysgyolo_yolo26_2.0.pt"
+        ]
+      }
+    },
+    {
+      "id": "manga_ocr",
+      "name": "MangaOCR (manga-ocr-base)",
+      "required": true,
+      "kind": "hf_dir",
+      "target_relpath": "models/ocr/manga_ocr",
+      "size_mb": 423.7,
+      "upstream_repo": "https://huggingface.co/kha-white/manga-ocr-base",
+      "license": "Apache-2.0 (code: https://github.com/kha-white/manga-ocr; check HF model card)",
+      "hf_repo_id": "kha-white/manga-ocr-base",
+      "files": [
+        "config.json",
+        "preprocessor_config.json",
+        "pytorch_model.bin",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+        "vocab.txt"
+      ],
+      "urls": {
+        "global": [
+          "https://huggingface.co/kha-white/manga-ocr-base/resolve/main/{file}",
+          "https://hf-mirror.com/kha-white/manga-ocr-base/resolve/main/{file}"
+        ],
+        "cn": [
+          "https://hf-mirror.com/kha-white/manga-ocr-base/resolve/main/{file}",
+          "https://huggingface.co/kha-white/manga-ocr-base/resolve/main/{file}"
+        ]
+      }
+    },
+    {
+      "id": "lama_large_onnx",
+      "name": "LaMa Large Inpainting (ONNX)",
+      "required": true,
+      "kind": "file",
+      "target_relpath": "models/inpainting/lamalarge.onnx",
+      "size_mb": 197.9,
+      "sha256": "107c8306ac1d27c83638d6535846986542dfe2707f1498b1ac9be25b4a963864",
+      "upstream_repo": "https://github.com/frederik-uni/manga-image-translator-rust/releases/tag/lama_large_512px",
+      "license": "Original LaMa Apache-2.0 (see upstream AnimeMangaInpainting / MIT-rust releases)",
+      "urls": {
+        "global": [
+          "https://github.com/frederik-uni/manga-image-translator-rust/releases/download/lama_large_512px/model.onnx",
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/lama_large_512px_inpainting.onnx"
+        ],
+        "cn": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/lama_large_512px_inpainting.onnx",
+          "https://github.com/frederik-uni/manga-image-translator-rust/releases/download/lama_large_512px/model.onnx"
+        ]
+      }
+    },
+    {
+      "id": "lama_large_ckpt",
+      "name": "LaMa Large Inpainting (PyTorch Fallback)",
+      "required": true,
+      "kind": "file",
+      "target_relpath": "models/inpainting/lama_large_512px.ckpt",
+      "size_mb": 195.1,
+      "sha256": "11d30fbb3000fb2eceae318b75d9ced9229d99ae990a7f8b3ac35c8d31f2c935",
+      "upstream_repo": "https://huggingface.co/dreMaz/AnimeMangaInpainting",
+      "license": "Original LaMa Apache-2.0 (see upstream AnimeMangaInpainting HF card)",
+      "urls": {
+        "global": [
+          "https://huggingface.co/dreMaz/AnimeMangaInpainting/resolve/main/lama_large_512px.ckpt",
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/lama_large_512px.ckpt"
+        ],
+        "cn": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/lama_large_512px.ckpt",
+          "https://hf-mirror.com/dreMaz/AnimeMangaInpainting/resolve/main/lama_large_512px.ckpt"
+        ]
+      }
+    }
+  ],
+  "fonts": [
+    {
+      "id": "source_han_sans_medium",
+      "role": "dialogue / dark_panel",
+      "filename": "SourceHanSansSC-Medium.otf",
+      "aliases": ["SourceHanSansSC-Medium-2.otf"],
+      "size_mb": 15.8,
+      "upstream_repo": "https://github.com/adobe-fonts/source-han-sans",
+      "license": "SIL Open Font License 1.1 (OFL-1.1)",
+      "urls": {
+        "global": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Medium.otf"
+        ],
+        "cn": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Medium.otf"
+        ]
+      }
+    },
+    {
+      "id": "source_han_sans_heavy",
+      "role": "shout / title",
+      "filename": "SourceHanSansSC-Heavy.otf",
+      "aliases": ["SourceHanSansSC-Heavy-2.otf"],
+      "size_mb": 16.8,
+      "upstream_repo": "https://github.com/adobe-fonts/source-han-sans",
+      "license": "SIL Open Font License 1.1 (OFL-1.1)",
+      "urls": {
+        "global": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Heavy.otf"
+        ],
+        "cn": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/OTF/SimplifiedChinese/SourceHanSansSC-Heavy.otf"
+        ]
+      }
+    },
+    {
+      "id": "source_han_serif_regular",
+      "role": "narration",
+      "filename": "SourceHanSerifCN-Regular.otf",
+      "aliases": ["SourceHanSerifCN-Regular-1.otf", "SourceHanSerifSC-Regular.otf"],
+      "size_mb": 11.1,
+      "upstream_repo": "https://github.com/adobe-fonts/source-han-serif",
+      "license": "SIL Open Font License 1.1 (OFL-1.1)",
+      "urls": {
+        "global": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/SubsetOTF/CN/SourceHanSerifCN-Regular.otf"
+        ],
+        "cn": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-serif/release/SubsetOTF/CN/SourceHanSerifCN-Regular.otf"
+        ]
+      }
+    },
+    {
+      "id": "source_han_ofl_license",
+      "role": "license",
+      "filename": "OFL-SourceHan-LICENSE.txt",
+      "aliases": ["LICENSE.txt"],
+      "size_mb": 0.01,
+      "upstream_repo": "https://github.com/adobe-fonts/source-han-sans",
+      "license": "SIL Open Font License 1.1 (OFL-1.1)",
+      "urls": {
+        "global": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/LICENSE.txt"
+        ],
+        "cn": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/release/LICENSE.txt"
+        ]
+      }
+    }
+  ]
+}

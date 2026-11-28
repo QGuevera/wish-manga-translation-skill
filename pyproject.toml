@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wish-manga-translation-skill"
+version = "0.1.0"
+description = "Autonomous wish-style manga localization CLI & Agent Skill powered by BubbleFit-CJK v3.1"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "QGuevera" }]
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "Pillow>=10.0.0",
+    "jieba>=0.42.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/QGuevera/wish-manga-translation-skill"
+Repository = "https://github.com/QGuevera/wish-manga-translation-skill"
+Issues = "https://github.com/QGuevera/wish-manga-translation-skill/issues"
+
+[project.scripts]
+manga-loc = "scripts.manga_loc_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["scripts*"]
