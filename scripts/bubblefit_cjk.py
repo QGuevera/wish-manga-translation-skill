@@ -500,6 +500,69 @@ def dp_balance_vertical(
     return (dp[k][n], cols)
 
 
+def _solve_vertical_col_ys(
+    col_chords: List[Tuple[float, float]],
+    col_heights: List[float],
+    cy: float,
+    cell: float,
+    ink_bias: float = 0.50,
+) -> Tuple[List[float], float, float, int]:
+    """Solve vertical top-Y positions for all columns, prioritizing strict top alignment.
+
+    Each column i has a safe feasible top-Y interval [L_i, U_i] = [top_i, bot_i - ch_i].
+    - Whenever the intersection [max(L_i), min(U_i)] is non-empty, ALL columns share an
+      exact common top baseline Y (zero stagger), chosen closest to the optical center.
+    - Only when bubble curvature makes a single top baseline geometrically impossible
+      (max(L_i) > min(U_i)) do we pick a consensus baseline Y* and clamp each column by
+      the minimum unavoidable displacement into [L_i, U_i].
+    """
+    k = len(col_heights)
+    L = [float(t) for t, _ in col_chords]
+    U = [max(float(t), float(b) - float(ch)) for (t, b), ch in zip(col_chords, col_heights)]
+
+    group_h = max(col_heights)
+    total_ch = sum(col_heights)
+    bbox_half = 0.5 * group_h
+    ink_half = sum(ch * ch for ch in col_heights) / (2.0 * max(1e-6, total_ch))
+    target_half = (1.0 - ink_bias) * bbox_half + ink_bias * ink_half
+    y_opt = cy - target_half
+
+    L_max = max(L)
+    U_min = min(U)
+    if L_max <= U_min + 1e-6:
+        hi_shared = max(L_max, U_min)
+        y_shared = max(L_max, min(hi_shared, y_opt))
+        ys = [max(L[i], min(U[i], y_shared)) for i in range(k)]
+        return ys, 0.0, 0.0, 0
+
+    candidates = {y_opt}
+    for i in range(k):
+        candidates.add(L[i])
+        candidates.add(U[i])
+        candidates.add(max(L[i], min(U[i], y_opt)))
+
+    best_score = 1e18
+    best_res: Tuple[List[float], float, float, int] = (L, 0.0, 0.0, 0)
+    for y_ref in sorted(candidates):
+        ys = [max(L[i], min(U[i], y_ref)) for i in range(k)]
+        align_l1 = sum(abs(ys[i] - y_ref) for i in range(k))
+        align_spread = max(ys) - min(ys)
+        n_disp = sum(1 for i in range(k) if abs(ys[i] - y_ref) > 1e-3)
+        blk_min = min(ys)
+        blk_max = max(ys[i] + col_heights[i] for i in range(k))
+        center_err = abs(0.5 * (blk_min + blk_max) - cy)
+        sc = (
+            align_l1
+            + 0.35 * align_spread
+            + n_disp * (cell * 0.15)
+            + 0.08 * center_err
+        )
+        if sc < best_score:
+            best_score = sc
+            best_res = (ys, align_l1, align_spread, n_disp)
+    return best_res
+
+
 def plan_vertical_layout(
     tokens: List[VToken],
     penalties: List[float],
@@ -563,32 +626,21 @@ def plan_vertical_layout(
             continue
         dp_cost, cols = res
 
-        col_ys = []
-        actual_min_y, actual_max_y = 1e9, -1e9
         col_heights = [sum(t.cells for t in c) * char_step - cell * char_gap_ratio for c in cols]
-        group_h = max(col_heights)
-        group_top = cy - group_h / 2.0
-        for ci, c in enumerate(cols):
-            ch = col_heights[ci]
-            top_y, bot_y = col_chords[ci]
-            if group_top >= top_y and group_top + ch <= bot_y:
-                centered_top = 0.5 * (top_y + bot_y) - ch / 2.0
-                if abs(centered_top - group_top) > cell * 0.4:
-                    y0 = 0.5 * group_top + 0.5 * centered_top
-                else:
-                    y0 = group_top
-                y0 = max(top_y, min(bot_y - ch, y0))
-            else:
-                y0 = max(top_y, min(bot_y - ch, 0.5 * (top_y + bot_y) - ch / 2.0))
-            col_ys.append(y0)
-            actual_min_y = min(actual_min_y, y0)
-            actual_max_y = max(actual_max_y, y0 + ch)
+        col_ys, align_l1, align_spread, n_disp = _solve_vertical_col_ys(col_chords, col_heights, cy, cell)
+        actual_min_y = min(col_ys)
+        actual_max_y = max(y0 + ch for y0, ch in zip(col_ys, col_heights))
 
         aspect_pen = abs(k - ideal_k) * 45.0
         blk_cx = x_start_left + block_w / 2.0
         blk_cy = 0.5 * (actual_min_y + actual_max_y)
-        drift_pen = math.hypot(blk_cx - cx, blk_cy - cy) / max(1.0, min(safe_w, safe_h)) * 180.0
-        total_cost = dp_cost + aspect_pen + drift_pen
+        total_ch = max(1e-6, sum(col_heights))
+        ink_cy = sum(ch * (y0 + 0.5 * ch) for y0, ch in zip(col_ys, col_heights)) / total_ch
+        min_safe = max(1.0, min(safe_w, safe_h))
+        drift_pen = math.hypot(blk_cx - cx, blk_cy - cy) / min_safe * 180.0
+        ink_drift_norm = math.hypot(blk_cx - cx, ink_cy - cy) / min_safe
+        align_pen = (align_l1 / max(1.0, cell)) * 90.0 + (align_spread / max(1.0, cell)) * 120.0
+        total_cost = dp_cost + aspect_pen + drift_pen + align_pen
 
         if total_cost < best_total_cost:
             best_total_cost = total_cost
@@ -603,6 +655,11 @@ def plan_vertical_layout(
                 "block_w": block_w,
                 "block_h": actual_max_y - actual_min_y,
                 "cost": total_cost,
+                "dp_cost": dp_cost,
+                "align_l1": align_l1,
+                "align_spread": align_spread,
+                "displaced_cols": n_disp,
+                "ink_drift_norm": ink_drift_norm,
             }
     return best_plan
 
@@ -811,6 +868,50 @@ class BubbleFitCJKRenderer:
                     )
         draw.text(xy, text, font=font, fill=(*fg, 255), anchor=anchor)
 
+    def _snap_vertical_alignment(
+        self,
+        tokens: List[VToken],
+        penalties: List[float],
+        geom: Dict[str, Any],
+        plan: Dict[str, Any],
+        direction: str,
+        size_min: int,
+    ) -> Dict[str, Any]:
+        """Step down font size gently (<=12%, >=size_min) only if doing so snaps
+        staggered multi-column vertical tops into clean alignment or relieves
+        severe corner-notch off-centering while preserving alignment."""
+        if direction != "v" or len(plan.get("cols", [])) < 2:
+            return plan
+        cur_spread = float(plan.get("align_spread", 0.0))
+        cur_drift = float(plan.get("ink_drift_norm", 0.0))
+        needs_align = cur_spread > plan["cell"] * 0.08
+        needs_recenter = (not needs_align) and cur_drift > 0.11
+        if not needs_align and not needs_recenter:
+            return plan
+
+        fs = int(plan["font_size"])
+        min_snap = max(size_min, int(round(fs * (0.88 if needs_align else 0.90))))
+        best_partial = None
+        for sz in range(fs - 1, min_snap - 1, -1):
+            cand = plan_vertical_layout(tokens, penalties, geom, sz)
+            if cand is None:
+                continue
+            cand_spread = float(cand.get("align_spread", 0.0))
+            cand_drift = float(cand.get("ink_drift_norm", 0.0))
+            if needs_align:
+                if cand_spread <= 1e-3 and cand.get("dp_cost", 0.0) <= plan.get("dp_cost", 0.0) + 150.0:
+                    return cand
+                if best_partial is None and cand_spread <= cur_spread * 0.5 and cand["cost"] < plan["cost"]:
+                    best_partial = cand
+            elif needs_recenter:
+                if (
+                    cand_spread <= max(cur_spread, 1e-3)
+                    and cand_drift <= min(0.10, cur_drift * 0.65)
+                    and cand.get("dp_cost", 0.0) <= plan.get("dp_cost", 0.0) + 60.0
+                ):
+                    return cand
+        return best_partial if best_partial is not None else plan
+
     def _find_best_font_size(
         self,
         text: str,
@@ -822,6 +923,7 @@ class BubbleFitCJKRenderer:
         page_h: int,
         size_min: int,
         size_max: int,
+        align_snap: bool = True,
     ) -> Optional[Dict[str, Any]]:
         font_path = self.get_font_path(style)
         lo, hi = size_min, size_max
@@ -837,6 +939,9 @@ class BubbleFitCJKRenderer:
                 lo = mid + 1
             else:
                 hi = mid - 1
+
+        if best_fit is not None and align_snap:
+            best_fit = self._snap_vertical_alignment(tokens, penalties, geom, best_fit, direction, size_min)
 
         if best_fit is None:
             hard_floor = max(10, int(round(page_h * 0.0112)))
@@ -982,21 +1087,26 @@ class BubbleFitCJKRenderer:
                 region_min = max(10, min(min_body, hi_cap))
 
             plan = self._find_best_font_size(
-                norm_text, tokens, penalties, geom, direction, style, H, region_min, max(region_min, hi_cap)
+                norm_text, tokens, penalties, geom, direction, style, H, region_min, max(region_min, hi_cap),
+                align_snap=False,
             )
             if plan is not None and not has_manual_scale and style == "dialogue" and plan["font_size"] > base_body:
                 target_sz = max(base_body, int(round(plan["font_size"] * 0.90)))
                 p2 = self._find_best_font_size(
-                    norm_text, tokens, penalties, geom, direction, style, H, min_body, target_sz
+                    norm_text, tokens, penalties, geom, direction, style, H, min_body, target_sz,
+                    align_snap=True,
                 )
                 if p2 is not None:
                     plan = p2
+            elif plan is not None and not has_manual_scale:
+                plan = self._snap_vertical_alignment(tokens, penalties, geom, plan, direction, region_min)
 
             # Honor explicit Agent font_scale rework override
             if plan is not None and has_manual_scale:
                 target_sz = max(10, int(round(plan["font_size"] * font_scale)))
                 p_ovr = self._find_best_font_size(
-                    norm_text, tokens, penalties, geom, direction, style, H, max(10, min(target_sz, region_min)), max(target_sz, 10)
+                    norm_text, tokens, penalties, geom, direction, style, H, max(10, min(target_sz, region_min)), max(target_sz, 10),
+                    align_snap=False,
                 )
                 if p_ovr is not None:
                     plan = p_ovr
@@ -1197,6 +1307,7 @@ class BubbleFitCJKRenderer:
                 "vertical_punct_shaped": True,
                 "fg_color": list(fg),
                 "has_stroke": stroke_col is not None,
+                "align_spread_px": round(float(plan.get("align_spread", 0.0)), 2),
             }
 
         return np.array(base_img.convert("RGB")), np.array(text_layer), page_meta
