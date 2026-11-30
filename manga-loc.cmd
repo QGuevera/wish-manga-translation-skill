@@ -1,6 +1,7 @@
 @echo off
 setlocal
 set PYTHONUTF8=1
+set PYTHONDONTWRITEBYTECODE=1
 set "SKILL_DIR=%~dp0"
 set "CLI_PY="
 

@@ -95,7 +95,7 @@
 生肉目录 ─▶ extract(检测/OCR/消字/分格排序) ─▶ Agent 看拼图 + 建术语表 + 带 `|` 翻译 ─▶ BubbleFit-CJK 嵌字 ─▶ 6维QA + 视觉复核 ─▶ 缺陷页秒级增量返工
 ```
 
-- **视觉前端解耦**：仅第 1 步 `extract` 调用本地 GPU 完成气泡分割、文本检测、MangaOCR 与 LaMa 涂白修图，后续全部为毫秒级纯 CPU 操作。
+- **本地视觉处理**。`extract` 负责气泡分割、文本检测与 MangaOCR。`render` 对泡外字合并 MTU 和 CTD 的笔画蒙版，再进行局部消字。只改排版时会复用消字底图。
 - **看图驱动翻译**：CLI 自动把多页编号拼成总览图，Agent 看清画面人物与情绪后再建术语表翻译，并在台词中标注 `|` 软断句与 `skip`（自动无痕还原拟声词/页码原画稿）。
 - **轮廓贴合 + 闭环质检**：`BubbleFit-CJK` 沿气泡内轮廓动态规划排布文字，随后由 `qa` 生成量化报告与原图/成品缺陷对比图，只对有问题页面秒级重渲，绝不重跑 OCR 与修图。
 
@@ -117,7 +117,7 @@
 - **核心 Python 库**（Python 3.10–3.12，见 [`pyproject.toml`](pyproject.toml)）：`opencv-python`、`numpy`、`Pillow`、`jieba`（中文分词防劈词）。
 - **外部视觉后端（纯子进程调用，未内置源码）**：[`manga-translator-ui`](https://github.com/hgmzhn/manga-translator-ui)（GPL-3.0）及其 Python/PyTorch 环境。
 - **5 组 AI 模型权重（约 0.94 GB，不随仓库分发）**：
-  - `mangalens.pt`（气泡分割）、`detect-20241225.ckpt`（主文本检测）、`ysgyolo_yolo26_2.0.pt`（倾斜框补充）、`manga-ocr-base`（日漫 OCR）、`lamalarge.onnx` / `lama_large_512px.ckpt`（涂白修图）。
+  - `mangalens.pt`（气泡分割）、`detect-20241225.ckpt`（主文本检测）、`comictextdetector.pt.onnx`（泡外笔画检测）、`ysgyolo_yolo26_2.0.pt`（倾斜框补充）、`manga-ocr-base`（日漫 OCR）、`lamalarge.onnx` / `lama_large_512px.ckpt`（涂白修图）。
   - 详细上游出处、许可协议与校验和见 [`models.json`](models.json) 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，可通过 `manga-loc setup` 自动校验下载或 `--manual` 手动获取。
 - **推荐嵌字字体（约 43 MB，SIL OFL 1.1）**：Adobe 思源黑体（Medium / Heavy）与思源宋体（Regular），由 `manga-loc setup --download-fonts` 自动拉取（缺失时自动兜底到系统字体）。
 

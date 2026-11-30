@@ -52,6 +52,27 @@
       }
     },
     {
+      "id": "comic_text_detector",
+      "name": "Comic Text Detector (CTD ONNX)",
+      "required": true,
+      "kind": "file",
+      "target_relpath": "models/detection/comictextdetector.pt.onnx",
+      "size_mb": 90.3,
+      "sha256": "1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f",
+      "upstream_repo": "https://github.com/dmMaze/comic-text-detector",
+      "license": "GPL-3.0 (distributed via manga-image-translator)",
+      "urls": {
+        "global": [
+          "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx",
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/comictextdetector.pt.onnx"
+        ],
+        "cn": [
+          "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/comictextdetector.pt.onnx",
+          "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx"
+        ]
+      }
+    },
+    {
       "id": "ysgyolo",
       "name": "YSG YOLO OBB Auxiliary Text Detector",
       "required": true,

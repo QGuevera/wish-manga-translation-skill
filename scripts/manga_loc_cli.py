@@ -19,6 +19,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import platform
@@ -26,6 +27,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure UTF-8 stdout/stderr on Windows regardless of caller shell
@@ -336,6 +338,9 @@ def cmd_extract(args: argparse.Namespace) -> None:
         "backend": backend.name,
         "pages": {},
     }
+    if backend.name == "mtu":
+        manifest["mtu_dir"] = rt["mtu_dir"]
+        manifest["mtu_python"] = rt["mtu_python"]
     preview_items: List[Tuple[str, Path]] = []
     total_regions = 0
     non_bubble_count = 0
@@ -419,6 +424,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
             "raw_path": str(ep.raw_path),
             "clean_path": str(ep.clean_path),
             "mask_path": str(ep.mask_path),
+            "text_mask_path": str(ep.text_mask_path),
             "preview_path": str(prev_path),
             "size": [W, H],
             "panel_count": len(panels),
@@ -456,6 +462,16 @@ def _normalize_trans_payload(data: Any) -> Dict[str, List[Dict[str, Any]]]:
     if isinstance(data, dict):
         return {k: v for k, v in data.items() if isinstance(v, list)}
     raise ValueError("Translations JSON must be an object mapping page_id -> list of items (or {'pages': {...}})")
+
+
+def _load_project_manifest(work_dir: Path) -> Dict[str, Any]:
+    path = work_dir / "project_manifest.json"
+    if not path.is_file():
+        raise SystemExit(f"Project manifest missing: {path}. Run `manga-loc extract` first.")
+    manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not manifest.get("pages") or any(not page.get("text_mask_path") for page in manifest["pages"].values()):
+        raise SystemExit(f"MTU + CTD requires a project with text masks: {path}. Run `manga-loc extract` in a fresh work directory.")
+    return manifest
 
 
 def cmd_merge_trans(args: argparse.Namespace) -> None:
@@ -504,7 +520,7 @@ def cmd_validate(args: argparse.Namespace) -> None:
 
     work_dir = Path(args.work).resolve()
     trans_path = Path(args.translations).resolve()
-    manifest = json.loads((work_dir / "project_manifest.json").read_text(encoding="utf-8-sig"))
+    manifest = _load_project_manifest(work_dir)
     trans_pages = _normalize_trans_payload(json.loads(trans_path.read_text(encoding="utf-8-sig")))
 
     errors: List[Dict[str, Any]] = []
@@ -575,6 +591,35 @@ def cmd_validate(args: argparse.Namespace) -> None:
         sys.exit(2)
 
 
+def _select_render_regions(regions, translations):
+    edits = {int(item["id"]): item for item in translations if "id" in item}
+    active, erase_ids = [], []
+    for region in regions:
+        bid = int(region["id"])
+        edit = edits.get(bid, {})
+        translation = str(edit.get("zh", "")).strip()
+        if edit.get("skip") is True or not translation:
+            if edit.get("restore_raw") is False:
+                erase_ids.append(bid)
+            continue
+        item = dict(region, translation=translation)
+        for key in ("direction", "style", "font_scale", "offset_xy", "stroke", "ink_color", "bbox_override"):
+            if edit.get(key) is not None:
+                item[key] = edit[key]
+        active.append(item)
+        erase_ids.append(bid)
+    return active, erase_ids
+
+
+def _cleanup_key(page, config_and_code):
+    digest = config_and_code.copy()
+    for name in ("raw_path", "clean_path", "mask_path", "text_mask_path"):
+        digest.update(hashlib.sha256(Path(page[name]).read_bytes()).digest())
+    geometry = [[r["id"], r["bbox"], r.get("lines"), r.get("has_bubble")] for r in page["regions"]]
+    digest.update(json.dumps([page["erase_ids"], geometry], separators=(",", ":")).encode("utf-8"))
+    return digest.hexdigest()
+
+
 def cmd_render(args: argparse.Namespace) -> None:
     import numpy as np
     from PIL import Image
@@ -588,11 +633,8 @@ def cmd_render(args: argparse.Namespace) -> None:
     layer_dir = out_dir / "text_layers"
     eff_clean_dir = out_dir / "effective_clean"
     sheets_dir = out_dir / "rendered_sheets"
-    final_dir.mkdir(parents=True, exist_ok=True)
-    layer_dir.mkdir(parents=True, exist_ok=True)
-    eff_clean_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest = json.loads((work_dir / "project_manifest.json").read_text(encoding="utf-8-sig"))
+    manifest = _load_project_manifest(work_dir)
     trans_pages = _normalize_trans_payload(json.loads(trans_path.read_text(encoding="utf-8-sig")))
     renderer = BubbleFitCJKRenderer(fonts=default_fonts(), render_scale=3)
 
@@ -609,74 +651,76 @@ def cmd_render(args: argparse.Namespace) -> None:
 
     rendered_bubbles = 0
     skipped_bubbles = 0
-    restored_raw_count = 0
+    cleanup_review = []
 
+    selections = {}
+    requests = {}
     for page_id in target_pages:
         pinfo = manifest["pages"][page_id]
-        clean_rgb = np.array(Image.open(pinfo["clean_path"]).convert("RGB"))
-        bmask = np.array(Image.open(pinfo["mask_path"]).convert("L"))
-        raw_p = Path(pinfo["raw_path"])
-        raw_rgb = np.array(Image.open(raw_p).convert("RGB")) if raw_p.exists() else None
-        t_items = {int(x["id"]): x for x in trans_pages.get(page_id, []) if "id" in x}
+        active, erase_ids = _select_render_regions(pinfo["regions"], trans_pages.get(page_id, []))
+        selections[page_id] = active
+        skipped_bubbles += len(pinfo["regions"]) - len(active)
+        requests[page_id] = dict(pinfo, erase_ids=erase_ids)
 
-        active_regs = []
-        restore_boxes: List[List[int]] = []
-        for r in pinfo["regions"]:
-            bid = int(r["id"])
-            ti = t_items.get(bid)
-            is_skipped = (not ti) or (ti.get("skip") is True) or (not str(ti.get("zh", "")).strip())
-            if is_skipped:
-                skipped_bubbles += 1
-                should_restore = False
-                if raw_rgb is not None:
-                    if ti and "restore_raw" in ti:
-                        should_restore = bool(ti["restore_raw"])
-                    elif ti and ti.get("skip") is True:
-                        should_restore = True
-                    elif not r.get("has_bubble", False):
-                        should_restore = True
-                if should_restore:
-                    restore_boxes.append(r["bbox"])
-                continue
+    config_path = work_dir / "extract_config.json"
+    runtime = resolve_runtime_config({"backend": manifest["backend"], "mtu_dir": manifest.get("mtu_dir"),
+                                      "mtu_python": manifest.get("mtu_python")})
+    backend = _get_visual_backend(runtime)
+    ctd_model = backend.require_ctd_model()
+    if not config_path.is_file():
+        raise SystemExit(f"Extraction configuration missing: {config_path}. Run `manga-loc extract` first.")
+    signature = hashlib.sha256(config_path.read_bytes())
+    signature.update((SCRIPT_DIR / "mtu_cleanup_worker.py").read_bytes())
+    signature.update(ctd_model.read_bytes())
+    cleanup_keys = {}
+    cached = {}
+    for page_id, page in requests.items():
+        try:
+            key = _cleanup_key(page, signature)
+        except FileNotFoundError as exc:
+            raise SystemExit(f"MTU + CTD input missing for page {page_id}: {exc.filename}. Run `manga-loc extract` first.") from exc
+        cleanup_keys[page_id] = key
+        previous = all_meta.get(page_id, {})
+        effective = eff_clean_dir / f"{page_id}.png"
+        if (previous.get("cleanup_key") == key and "cleanup" in previous and effective.is_file()
+                and hashlib.sha256(effective.read_bytes()).hexdigest() == previous.get("cleanup_image_hash")):
+            cached[page_id] = previous["cleanup"]
 
-            reg_copy = dict(r)
-            reg_copy["translation"] = str(ti["zh"]).strip()
-            for opt_k in ("direction", "style", "font_scale", "offset_xy", "stroke", "ink_color", "bbox_override"):
-                if opt_k in ti and ti[opt_k] is not None:
-                    reg_copy[opt_k] = ti[opt_k]
-            active_regs.append(reg_copy)
-            rendered_bubbles += 1
+    with TemporaryDirectory(prefix="cleanup-", dir=work_dir) as staging:
+        staging_dir = Path(staging)
+        pending = {page_id: page for page_id, page in requests.items() if page_id not in cached}
+        selective = dict(cached)
+        if pending:
+            selective.update(backend.repair_batch(pending, config_path, staging_dir, ctd_model))
 
-        # Restore raw pixels for skipped SFX/background boxes WITHOUT touching any active region bbox!
-        eff_clean_path = eff_clean_dir / f"{page_id}.png"
-        if restore_boxes and raw_rgb is not None:
-            H_img, W_img = clean_rgb.shape[:2]
-            active_protect = np.zeros((H_img, W_img), dtype=bool)
-            for ar in active_regs:
-                ab = ar.get("bbox_override") or ar["bbox"]
-                ax1, ay1 = max(0, int(ab[0]) - 2), max(0, int(ab[1]) - 2)
-                ax2, ay2 = min(W_img, int(ab[2]) + 2), min(H_img, int(ab[3]) + 2)
-                active_protect[ay1:ay2, ax1:ax2] = True
-            for rb in restore_boxes:
-                x1, y1, x2, y2 = rb
-                pad = 8
-                rx1, ry1 = max(0, x1 - pad), max(0, y1 - pad)
-                rx2, ry2 = min(W_img, x2 + pad), min(H_img, y2 + pad)
-                patch_mask = ~active_protect[ry1:ry2, rx1:rx2]
-                if np.any(patch_mask):
-                    sub_clean = clean_rgb[ry1:ry2, rx1:rx2]
-                    sub_raw = raw_rgb[ry1:ry2, rx1:rx2]
-                    sub_clean[patch_mask] = sub_raw[patch_mask]
-                    restored_raw_count += 1
-            Image.fromarray(clean_rgb).save(eff_clean_path)
-        elif eff_clean_path.exists():
-            eff_clean_path.unlink()
+        for directory in (final_dir, layer_dir, eff_clean_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        for page_id in target_pages:
+            pinfo = manifest["pages"][page_id]
+            eff_clean_path = eff_clean_dir / f"{page_id}.png"
+            if page_id in pending:
+                eff_clean_path.write_bytes((staging_dir / f"{page_id}.png").read_bytes())
+            with Image.open(pinfo["mask_path"]) as image:
+                bmask = np.array(image.convert("L"))
+            with Image.open(eff_clean_path) as image:
+                clean_rgb = np.array(image.convert("RGB"))
+            result = selective[page_id]
+            held = result["held"]
+            review = [{"page": page_id, "id": r["id"], "bbox": r["bbox"], "reason": held[str(r["id"])]}
+                      for r in pinfo["regions"] if str(r["id"]) in held]
+            active_regs = [r for r in selections[page_id] if str(r["id"]) not in held]
 
-        out_rgb, text_rgba, pmeta = renderer.render_page(clean_rgb, bmask, active_regs)
-        Image.fromarray(out_rgb).save(final_dir / f"{page_id}.png")
-        Image.fromarray(text_rgba, mode="RGBA").save(layer_dir / f"{page_id}_text.png")
-        all_meta[page_id] = pmeta
-        gt_eval["pages"][page_id] = {"regions": active_regs}
+            out_rgb, text_rgba, pmeta = renderer.render_page(clean_rgb, bmask, active_regs)
+            Image.fromarray(out_rgb).save(final_dir / f"{page_id}.png")
+            Image.fromarray(text_rgba, mode="RGBA").save(layer_dir / f"{page_id}_text.png")
+            pmeta["cleanup"] = result
+            pmeta["cleanup_review"] = review
+            pmeta["cleanup_key"] = cleanup_keys[page_id]
+            pmeta["cleanup_image_hash"] = hashlib.sha256(eff_clean_path.read_bytes()).hexdigest()
+            cleanup_review.extend(review)
+            rendered_bubbles += len(active_regs)
+            all_meta[page_id] = pmeta
+            gt_eval["pages"][page_id] = {"regions": active_regs}
 
     meta_path.write_text(json.dumps(all_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     gt_path.write_text(json.dumps(gt_eval, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -696,7 +740,10 @@ def cmd_render(args: argparse.Namespace) -> None:
         "pages_rendered": target_pages,
         "rendered_bubbles": rendered_bubbles,
         "skipped_bubbles": skipped_bubbles,
-        "restored_raw_regions": restored_raw_count,
+        "cleanup_review_count": len(cleanup_review),
+        "cleanup_review": cleanup_review,
+        "cleanup_cache_hits": len(cached),
+        "cleanup_ctd_pages": sum(result["ctd_device"] is not None for result in selective.values()),
         "final_dir": str(final_dir),
         "text_layers_dir": str(layer_dir),
         "rendered_sheets": sheet_paths,
@@ -712,20 +759,32 @@ def cmd_qa(args: argparse.Namespace) -> None:
     final_dir = out_dir / "final"
     gt_path = out_dir / "active_gt.json"
     meta_path = out_dir / "layout_meta.json"
-    if not gt_path.exists():
-        raise SystemExit(f"active_gt.json not found in {out_dir}. Run `render` first.")
+    _load_project_manifest(work_dir)
+    if not gt_path.is_file() or not meta_path.is_file():
+        raise SystemExit(f"Render metadata missing in {out_dir}. Run `manga-loc render` first.")
 
     gt_eval = json.loads(gt_path.read_text(encoding="utf-8-sig"))
+    recorded = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    clean_dir = out_dir / "effective_clean"
+    for page_id in gt_eval["pages"]:
+        if ("ctd_device" not in recorded.get(page_id, {}).get("cleanup", {})
+                or not (clean_dir / f"{page_id}.png").is_file()):
+            raise SystemExit(f"MTU + CTD render data missing for page {page_id}. Run `manga-loc render` first.")
     qa_report = score_system(
         system_name="BubbleFit-CJK-v3.1",
         gt_data=gt_eval,
-        clean_dir=work_dir / "clean",
+        clean_dir=clean_dir,
         mask_dir=work_dir / "bubble_masks",
         rendered_dir=final_dir,
         meta_path=meta_path,
         engineering_meta={"cleanliness_score": 3.9, "automation_score": 9.8},
     )
     summary = build_agent_qa_summary(qa_report)
+    cleanup_review = [item for meta in recorded.values() for item in meta.get("cleanup_review", [])]
+    summary["cleanup_review_count"] = len(cleanup_review)
+    summary["cleanup_review"] = cleanup_review
+    if cleanup_review:
+        summary["verdict"] = "NEEDS_REWORK"
 
     report_path = out_dir / "qa_report.json"
     summary_path = out_dir / "qa_summary.json"
@@ -752,6 +811,8 @@ def cmd_qa(args: argparse.Namespace) -> None:
         "hard_fail_count": summary["hard_fail_count"],
         "fail_count": summary["fail_count"],
         "style_hint_count": summary["style_hint_count"],
+        "cleanup_review_count": len(cleanup_review),
+        "cleanup_review": cleanup_review[:16],
         "semantic_split_pct": summary["key_metrics"]["semantic_split_pct"],
         "avg_overflow_pct": summary["key_metrics"]["avg_overflow_pct"],
         "qa_summary_json": str(summary_path),
@@ -767,7 +828,7 @@ def cmd_crop(args: argparse.Namespace) -> None:
 
     work_dir = Path(args.work).resolve()
     out_dir = Path(args.output).resolve() if args.output else None
-    manifest = json.loads((work_dir / "project_manifest.json").read_text(encoding="utf-8-sig"))
+    manifest = _load_project_manifest(work_dir)
 
     avail_pages = list(manifest["pages"].keys())
     raw_items = args.items if isinstance(args.items, list) else [str(args.items)]
@@ -819,7 +880,8 @@ def cmd_crop(args: argparse.Namespace) -> None:
             font=f_hdr,
         )
         raw_im = Image.open(pinfo["raw_path"]).convert("RGB")
-        cln_im = Image.open(pinfo["clean_path"]).convert("RGB")
+        clean = out_dir / "effective_clean" / f"{pid}.png" if out_dir is not None else None
+        cln_im = Image.open(clean if clean is not None and clean.is_file() else pinfo["clean_path"]).convert("RGB")
         canvas.paste(crop_fit(raw_im, reg["bbox"]), (pad, oy + hdr_h))
         canvas.paste(crop_fit(cln_im, reg["bbox"]), (pad + tile_w + 10, oy + hdr_h))
         if cols == 3 and out_dir is not None:

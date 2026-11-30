@@ -141,6 +141,15 @@ class MTUVisionBackend(VisualBackend):
         else:
             self.mtu_python = None
 
+    def require_ctd_model(self) -> Path:
+        if self.mtu_dir is None:
+            raise SystemExit("MTU is required. Run `manga-loc doctor`.")
+        spec = next(m for m in load_models_manifest()["models"] if m["id"] == "comic_text_detector")
+        path = self.mtu_dir / spec["target_relpath"]
+        if not path.is_file() or path.stat().st_size <= 1024:
+            raise SystemExit(f"Required CTD model missing: {path}. Run `manga-loc doctor` for setup details.")
+        return path
+
     def probe_gpu(self) -> Dict[str, Any]:
         """Probe torch/CUDA/MPS availability inside the MTU Python interpreter."""
         if not self.mtu_python or not self.mtu_python.is_file():
@@ -280,11 +289,13 @@ class MTUVisionBackend(VisualBackend):
                 "Run `manga-loc setup --mtu-dir <path> --mtu-python <python>` or `manga-loc doctor`."
             )
 
+        self.require_ctd_model()
         raw_stage = work_dir / "raw_stage"
         mtu_out = work_dir / "mtu_stage_out"
         clean_dir = work_dir / "clean"
         mask_dir = work_dir / "bubble_masks"
-        for d in (raw_stage, mtu_out, clean_dir, mask_dir):
+        text_mask_dir = work_dir / "text_masks"
+        for d in (raw_stage, mtu_out, clean_dir, mask_dir, text_mask_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         # Clean stale staged files so MTU only processes the requested images
@@ -293,6 +304,7 @@ class MTUVisionBackend(VisualBackend):
                 old.unlink()
         for p in imgs:
             shutil.copy2(p, raw_stage / p.name)
+            (text_mask_dir / f"{p.stem}.png").unlink(missing_ok=True)
 
         # Determine whether to pass --use-gpu
         if device == "cpu":
@@ -305,6 +317,7 @@ class MTUVisionBackend(VisualBackend):
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         # Step 1: MangaLens bubble segmentation in isolated MTU subprocess (clean GPU memory release)
         ml_proc = subprocess.run(
@@ -356,8 +369,9 @@ class MTUVisionBackend(VisualBackend):
 
         mtu_cmd = [
             str(self.mtu_python),
-            "-m",
-            "manga_translator",
+            str(Path(__file__).with_name("mtu_cleanup_worker.py")),
+            "capture",
+            str(text_mask_dir),
             "local",
             "-i",
             str(raw_stage),
@@ -410,11 +424,38 @@ class MTUVisionBackend(VisualBackend):
                 val = next(iter(data.values()))
                 raw_regs = val.get("regions", []) if isinstance(val, dict) else val
 
+            text_mask = text_mask_dir / f"{stem}.png"
+            if not text_mask.is_file():
+                if raw_regs:
+                    raise SystemExit(f"MTU produced OCR without a detector mask for {stem}. See {work_dir / 'mtu_extract.log'}")
+                with Image.open(raw_staged) as source:
+                    Image.new("L", source.size).save(text_mask)
             extracted[stem] = ExtractedPageData(
                 stem=stem,
                 raw_path=raw_staged,
                 clean_path=clean_dst,
                 mask_path=mask_dir / f"{stem}_bubbles.png",
                 raw_regions=raw_regs,
+                text_mask_path=text_mask,
             )
         return extracted
+
+    def repair_batch(self, pages: Dict[str, Any], config_path: Path, result_dir: Path,
+                     ctd_model: Path) -> Dict[str, Any]:
+        if not self.mtu_dir or not self.mtu_python:
+            raise SystemExit("MTU is required for selective cleanup. Run `manga-loc doctor`.")
+
+        requests = result_dir / "requests.json"
+        requests.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
+        cmd = [str(self.mtu_python), str(Path(__file__).with_name("mtu_cleanup_worker.py")),
+               "repair", str(config_path), str(requests), str(result_dir), str(ctd_model)]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(self.mtu_dir), env={**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        log = config_path.parent / "mtu_cleanup.log"
+        log.write_text(f"EXIT={proc.returncode}\n{proc.stdout}\n{proc.stderr}", encoding="utf-8")
+        if proc.returncode != 0:
+            raise SystemExit(f"MTU selective cleanup failed (exit {proc.returncode}). See {log}")
+        return json.loads((result_dir / "cleanup.json").read_text(encoding="utf-8"))

@@ -19,6 +19,7 @@ class ExtractedPageData:
     clean_path: Path
     mask_path: Path
     raw_regions: List[Dict[str, Any]]
+    text_mask_path: Path
 
 
 class VisualBackend(ABC):
@@ -44,6 +45,7 @@ class VisualBackend(ABC):
           - `<work_dir>/raw_stage/<name>`
           - `<work_dir>/bubble_masks/<stem>_bubbles.png`
           - `<work_dir>/clean/<stem>.png`
+          - `<work_dir>/text_masks/<stem>.png`
         and return per-page `ExtractedPageData` keyed by `stem`.
         """
         raise NotImplementedError

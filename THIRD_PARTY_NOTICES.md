@@ -17,12 +17,13 @@ This repository **does not redistribute** any third-party GPL source code, AI mo
 
 ## 2. AI Model Weights (Downloaded Separately by User)
 
-When using the default `mtu` vision backend, the following 5 model checkpoints are downloaded directly from upstream hosts or public mirrors listed in [`models.json`](models.json). **Users are responsible for reviewing and complying with each model's license and usage restrictions** (especially non-commercial / academic restrictions).
+The MTU + CTD vision backend downloads the following checkpoints from upstream hosts or mirrors listed in [`models.json`](models.json). **Users are responsible for reviewing and complying with each model's license and usage restrictions** (especially non-commercial / academic restrictions).
 
 | Model | Target File | Upstream Source | License / Restrictions |
 | :--- | :--- | :--- | :--- |
 | **MangaLens Bubble Segmentation** | `models/detection/mangalens.pt` | https://huggingface.co/huyvux3005/manga109-segmentation-bubble | Trained on Manga109; check upstream HuggingFace model card & Manga109 license (academic / non-commercial restrictions may apply). |
 | **Default Text Detector (`detect-20241225`)** | `models/detection/detect-20241225.ckpt` | https://github.com/zyddnys/manga-image-translator/releases/tag/beta-0.3 | Distributed under `manga-image-translator` (GPL-3.0). |
+| **Comic Text Detector (CTD ONNX)** | `models/detection/comictextdetector.pt.onnx` | https://github.com/dmMaze/comic-text-detector | Model distributed via `manga-image-translator` (GPL-3.0). |
 | **YSG YOLO OBB Text Detector** | `models/detection/ysgyolo_yolo26_2.0.pt` | https://github.com/lhj5426/YSG | See upstream YSG repository and Ultralytics AGPL-3.0 / enterprise terms for YOLO weights/runtime. |
 | **MangaOCR (`manga-ocr-base`)** | `models/ocr/manga_ocr/*` | https://huggingface.co/kha-white/manga-ocr-base (code: https://github.com/kha-white/manga-ocr) | Code is **Apache-2.0**; see HuggingFace model card for weight terms. |
 | **LaMa Large Inpainting (`lama_large_512px` / ONNX)** | `models/inpainting/lamalarge.onnx` & `lama_large_512px.ckpt` | https://huggingface.co/dreMaz/AnimeMangaInpainting & https://github.com/frederik-uni/manga-image-translator-rust/releases (original LaMa: https://github.com/advimman/lama) | Original LaMa codebase is **Apache-2.0**; check upstream fine-tuned checkpoint cards. |
