@@ -5,7 +5,7 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 
 # wish-manga-translation-skill — 许愿式全自动漫画汉化工作流
 
-本 skill 将本地视觉引擎（气泡分割 + 文本检测 + MangaOCR + LaMa Large 消字 + BubbleFit-CJK v3.1 轮廓嵌字）与你的多模态理解、高质量翻译及视觉质检能力结合，实现“给一个生肉目录 → 自动交付高质量熟肉成品 + Photoshop 透明文字层 + QA 报告”的闭环。
+本 skill 将本地视觉引擎（气泡分割 + 文本检测 + MangaOCR + LaMa Large 消字 + BubbleFit-CJK v3.1 轮廓嵌字）与你的多模态理解、高质量翻译及视觉质检能力结合，实现“给一个生肉目录 → 自动交付干净的 `熟肉` 成品 + QA 报告（中间产物全放 `work`，验收后自动清理中间图片节省空间）”的闭环。
 
 ## 工具入口（零硬编码，跨平台通用）
 
@@ -33,11 +33,15 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 
 ---
 
-## 安全边界（必须遵守）
+## 安全边界与目录交付规范（必须遵守）
 
 1. **绝不修改原始生肉图片**。`extract` 只扫描输入目录顶层的图片文件，自动忽略子目录。
 2. **严禁偷看或复用输入目录中已有的输出子目录**（例如历史测试留下的译文 JSON 或成品图），除非用户明确要求基于已有译文返工。
-3. 所有中间文件放进独立工作目录 `<work_dir>`（例如 `<output_dir>\_work`），最终成品输出到用户指定目录（或 `<raw_dir>\localized_output`）。
+3. **目录隔离，保持公共目录干净**：
+   - **最终熟肉目录（默认 `<卷目录>/熟肉`）**：汉化结果默认保存在同级 `熟肉` 目录（除非用户另行指定）；**`熟肉` 目录内应当只平铺放置最终成品图片（即 `final` 的内容）**，绝不混入 `text_layers`、消字图、蒙版、预览拼图或 JSON 报告。
+   - **独立工作目录（默认 `<卷目录>/work`）**：所有中间产物（OCR 缓存、消字图、蒙版、渲染暂存 `<work_dir>\render_out`、译文 JSON、术语表、QA 报告）专门放入 `work` 中，保持公共目录干净。
+4. **验收后清理中间图片节约空间**：汉化完成并发布成品到 `熟肉` 后，除原始生肉与最终熟肉外，所有中间图片文件（消字图、蒙版、透明文字层、预览拼图、核查截图等）都应当通过 `manga-loc finalize` 清理以节约内存与磁盘空间，仅在 `work` 中保留轻量译文/术语表/QA JSON（仅当用户明确要求保留透明文字层时才加 `--keep-text-layers`）。
+5. **人工返工回复规范**：凡人工要求对指定页面返工，修改并发布到 `熟肉` 后，**回复必须为每一张修改后的成品图带上完整路径的可点击超链接**（如 `[067.png](file:///.../熟肉/067.png)`，Windows 路径使用正斜杠 `/`），方便人工直接从侧边栏预览。
 
 ---
 
@@ -49,27 +53,45 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 & "<skill_dir>\manga-loc.cmd" extract -i "<raw_dir>" -w "<work_dir>"
 ```
 
-- 完成后会输出 JSON 摘要，并生成：
-  - `<work_dir>\ocr_work.json`：按**日漫分格阅读顺序（从上到下、从右到左）**排好序号的 OCR 文本与几何元数据（`id`, `panel`, `jp`, `in_bubble`, `bg_type`, `direction`, `style`, `char_budget`, `bbox_norm`, `ocr_flags`）。
+- 完成后会输出 JSON 摘要（含自动发现的上游系列术语表 `discovered_glossaries`），并生成：
+  - `<work_dir>\ocr_work.json`：按**日漫分格阅读顺序（从上到下、从右到左）**排好序号的 OCR 文本与几何元数据（`id`, `panel`, `jp`, `in_bubble`, `bg_type`, `direction`, `style`, `char_budget`, `orig_font_px`, `orig_font_ratio`, `angle_hint`, `bbox_norm`, `ocr_flags`）。
   - `<work_dir>\preview_sheets\preview_sheet_01.jpg` 等：每张拼 6 页带编号的侦察总览图（**绿框 = 气泡内，橙框 = 无气泡**）。
   - `<work_dir>\text_masks`：原分辨率文字检测蒙版，供 `render` 按翻译选择生成消字底图。
-- **务必看图建立语境**：直接读取 `preview_sheets\preview_sheet_*.jpg`，快速掌握人物关系、表情情绪、说话人性别/身份、以及哪些橙框其实是背景招牌/拟声词/页码（`page_number_candidate` 必须 `skip: true` 以保留原页码）。
-- **标题/数字/可疑 OCR 用 `crop` 放大核对**：总览图有缩略压缩，凡涉及**章节标题、具体年龄/数字、人名、或带 `ocr_flags` 的框**，优先用一次 `crop` 合并切出原分辨率特写核对原日文，避免把 `二十三歳` 看成 `二十二歳` 或漏看细长气泡底部的残留假名。
+- **务必看图建立语境并扫查漏框**：
+  - 直接读取 `preview_sheets\preview_sheet_*.jpg`，掌握人物关系、表情情绪、气泡风格（手写/强调/常规），以及哪些橙框是背景招牌/拟声词/页码（`page_number_candidate` 必须 `skip: true`）。
+  - **重点防漏译/特殊排版扫查**：顺手确认画面中是否有 OCR 漏检或破碎识别的**手机屏幕/搜索栏、倾斜斜气泡、泡外小字台词、横折竖标题、以及与台词同泡共存的原印刷大字/数字**（如 `150万`）。**特别注意：凡 `in_bubble: true` 且带 `tilted_bubble_candidate`、`garbled_ocr_candidate` 或 `shared_tilted_bubble_ids` 的气泡（常见 OCR 乱码如 `#q44}`），几乎一定是斜排台词而非拟声词，绝不可当作拟声词直接跳过！** 必须看原图/`crop` 读出完整台词，并按第 2 步沿气泡主轴用 `angle` 补排。
+- **标题/数字/可疑 OCR 用 `crop` 放大核对**：凡涉及**章节标题、目录页、具体年龄/数字、人名、或带 `ocr_flags`（尤其 `tilted_bubble_candidate` / `garbled_ocr_candidate`）的框**，优先用一次 `crop` 合并切出原分辨率特写核对原日文（对斜气泡 `crop` 会自动附加**扶正视角图**，避免斜着看图误读假名）。
 
 ### 第 2 步：建术语表与分批高质量翻译（`merge-trans`）
 
-1. **先通读本批次 OCR + 总览图**，在 `<work_dir>\glossary.json` 记录人名、称谓、口癖与关系（如超过 12 页，建议每 10–15 页分一批翻译并持久化术语表，确保全卷人名与语气一致）。
-2. **翻译与排版规范**：
-   - **地道自然**：贴合角色性格、年龄与画面情绪，避免机翻腔；中文漫画台词句尾通常不加句号 `。`（问号/感叹号/省略号保留）。
-   - **字数预算 (`char_budget`)**：尽量贴近或略低于 `char_budget`，宁精炼勿啰嗦，避免撑爆小气泡。
-   - **主动加 `|` 软断句符（高价值！）**：对 ≥6 字的竖排台词，在自然语义/词组边界插入 `|`（例如 `"我早就|跟你说过了吧"`, `"等等|你先别急"`）。嵌字引擎会优先在 `|` 处换列，显著减少跨列拆词，且**绝不会把 `|` 画在图上**。
-   - **保留拟声词与背景字 (`skip: true`)**：画面手绘拟声词（如 ドキ、ガタッ）、无关背景小字、水印或误检框设 `"zh": "", "skip": true`，选择性消字会保护这些区域的原像素。
-   - **选择合适的 `style`**：
-     - `dialogue`：常规黑体对话（气泡内默认）
-     - `shout`：粗黑体（喊叫、愤怒、尖刺气泡、情绪爆发）
+1. **跨卷术语统一与指定台词精确落版**：
+   - 先检查 `extract` 返回的 `discovered_glossaries`（或同系列前卷的 `glossary.json` / 系列根目录 `series_glossary.json`），继承既有人名、昵称与专有名词，避免跨卷译名漂移。
+   - 在 `<work_dir>\glossary.json`（及多卷连载时的系列级 `series_glossary.json`）维护：
+     - `canonical_terms`：`{"原文关键名": "标准译名"}`（**对白、目录页、章节题栏三处必须一致**）
+     - `forbidden_variants`：`{"原文关键名": ["禁用旧译"]}`
+     - `pinned_lines`：`[{"page": "105", "id": 3, "zh": "用户指定的原句"}]`（凡用户定点指定的台词，**必须原字落版，严禁私自改写**）
+2. **翻译、风格与排版规范**：
+   - **地道自然 & 保留情绪符号**：贴合角色性格与情绪，句尾通常不加句号 `。`；**原稿中的 `♡`、`♥`、`♪`、`！？` 等情绪符号必须保留**（渲染器自带全字体缺字回退，不会出现方块 `□`）。
+   - **外语原样保留 & 双层大小字层级**：
+     - 凡带 `foreign_english_candidate` 标记或画面为外国角色说英文的对白（如 `"Smells great!"`、`"Jealous, bro!"`），**默认设 `"skip": true` 保留原图英文**，切勿擅自汉化破坏语言隔阂剧情。
+     - 若原稿为“大字外语/片假名 + 旁侧小字日文释义”（如 `MY WIFE` 配小字 `我太太`），可将原框设 `skip: true, restore_raw: false` 消字后，用两个自定义子框（`use_bbox_only: true, erase: false`）分别排大字（竖排正立英文可设 `"latin_mode": "upright"`）与小字中文。
+   - **字号与风格贴合原稿 (`style` & `orig_font_ratio`)**：
+     - `dialogue`：常规黑体对话（同页常规对话自动强一致字号）
+     - `shout`：粗黑体（喊叫、愤怒、情绪爆发、尖刺泡）
      - `narration`：宋体（方框旁白、内心独白、时间地点注释）
-     - `title`：章节大标题
+     - `title`：章节大标题 / 醒目大字
      - `dark_panel`：黑底/暗底反白字
+     - `cute`：圆体/可爱手写感（撒娇、俏皮、带 `♡` 昵称台词，如「叫我黑子♡」）
+     - 带 `large_emphasis_candidate`（`orig_font_ratio >= 1.90`）的大字/强调泡会自动按原字大小放大且不被常规对话拉平；如原稿为整页冲击大字或特殊强调，配合 `shout`/`title`/`cute` 及 `font_scale`（`0.45`–`2.60`）或 `font_size` 精确还原压迫感。
+   - **无底框同段成组排版 (`layout_group`)**：
+     - 同一画格内顶部对齐的多列无底框旁白/暗底独白会自动成组统一字号、字距与列首基线；若同段独白存在错层或跨列间距略大，显式标相同 `"layout_group": "g1"`（可选 `"group_align": "top" | "keep_y"`）即可整组同步。
+   - **字数预算 (`char_budget`) 与 `|` 软断句符**：
+     - 尽量贴近或略低于 `char_budget`；对 ≥6 字的竖排台词主动在自然词界插入 `|`（如 `"我早就|跟你说过了吧"`），引擎优先在此换列且绝不渲染 `|`。
+   - **倾斜排版 (`angle`)、斜气泡整泡重排、折行标题与漏框补嵌**：
+     - 倾斜手机屏、斜气泡参考 `angle_hint` 设置 `"angle"`（顺时针角度，`-90` 至 `+90`，正值顺时针如斜泡 `54`，负值逆时针如微斜手机屏 `-3`）。
+     - **斜气泡碎框合并（`tilted_bubble_candidate` / `shared_tilted_bubble_ids`）**：若 OCR 把一条斜气泡拆成多个乱码碎框（如 `id: 4` 与 `id: 6`），将碎框全部设 `"skip": true, "restore_raw": false`，再新增**一个**自定义区域（`"id": 101, "bbox": <bubble_bbox>, "in_bubble": true, "use_bbox_only": false, "erase": true, "angle": <angle_hint>, "direction": "v", "style": "shout"`）；消字器会自动仅在斜气泡连通域内用 CTD 完整清字（不伤泡外背景），嵌字器会沿气泡主轴精准斜排。
+     - OCR 漏检的手机搜索栏、泡外台词，直接新增 `id >= 101` 的条目并附 `"bbox": [x1,y1,x2,y2], "erase": true`（需严控在该框内时加 `"use_bbox_only": true`）；横折竖等异形标题可将原框设 `skip: true, restore_raw: false`，再拆 2 个 `erase: false, use_bbox_only: true` 子框分别落版。
+   - **保留拟声词与背景字 (`skip: true`)**：手绘拟声词、页码、无关招牌设 `"zh": "", "skip": true`。
 3. **译文 JSON 格式**（每批写入临时文件如 `<work_dir>\batch_01.json` 后合并）：
 
 ```json
@@ -77,8 +99,9 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
   "pages": {
     "064": [
       { "id": 1, "zh": "早上好！|今天起得真早呢", "style": "dialogue" },
-      { "id": 2, "zh": "别开玩笑了！", "style": "shout" },
-      { "id": 3, "zh": "", "skip": true }
+      { "id": 2, "zh": "叫我|黑子♡", "style": "cute" },
+      { "id": 3, "zh": "", "skip": true },
+      { "id": 101, "zh": "去她家 同意做爱", "bbox": [260, 480, 460, 515], "direction": "h", "angle": -4, "use_bbox_only": true, "erase": true }
     ]
   }
 }
@@ -94,65 +117,75 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 
 ```powershell
 & "<skill_dir>\manga-loc.cmd" validate -w "<work_dir>" -t "<work_dir>\translations.json"
-& "<skill_dir>\manga-loc.cmd" render -w "<work_dir>" -t "<work_dir>\translations.json" -o "<output_dir>"
+& "<skill_dir>\manga-loc.cmd" render -w "<work_dir>" -t "<work_dir>\translations.json" -o "<work_dir>\render_out"
 ```
 
-- `validate` 若报错（缺页、缺 ID、残留日文假名、非法标记等），先修复再渲染。
-- `render` 会产出：
-  - `<output_dir>\final\*.png`：成品熟肉图
-  - `<output_dir>\text_layers\*_text.png`：透明 RGBA 文字层（方便后续 PS 微调）
-  - `<output_dir>\rendered_sheets\rendered_sheet_*.jpg`：成品 6 页总览拼图
-- 消字底图按翻译选择从原图合成。泡外字使用 MTU ＋ CTD 的笔画蒙版，纯色区域直接填色，其余用局部 LaMa。消字蒙版不足或碰到保留项时，`cleanup_review` 会列出页码和区域 ID，预览保留原字供复核。
+- **注意**：`render` 的 `-o` 应指向 `<work_dir>\render_out`（暂存于 `work` 内），切勿直接 `-o` 写进 `熟肉` 目录，以免把 `text_layers`、`effective_clean`、`rendered_sheets` 和 JSON 混进最终交付目录。
+- `validate` 会自动加载 `<work_dir>\glossary.json` 与系列级 `series_glossary.json`，检查缺页、缺 ID、残留日文假名、非法标记、禁用旧译（`forbidden_variants`）、指定台词核对（`pinned_lines`）与规范术语一致性（可加 `--strict-glossary` 强制报错）。有错误先修复再渲染。
+- `render` 会在 `<work_dir>\render_out` 下暂存：
+  - `final\*.png`：待发布的成品熟肉图
+  - `text_layers\*_text.png`：透明 RGBA 文字层（供 QA 遮挡检测与可选 PS 导出）
+  - `rendered_sheets\rendered_sheet_*.jpg`：成品 6 页总览拼图
+- 消字底图沿用 MTU ＋ CTD 笔画蒙版选择性合成（纯色直填、复杂背景局部 LaMa）；同泡内如有保留印刷字/图案（如 `150万`），嵌字引擎会自动避让已有暗色元素。消字蒙版不足或碰到保留项时，`cleanup_review` 会列出页码和区域 ID 供复核。
 - CTD 权重固定放在 MTU 的 `models/detection/comictextdetector.pt.onnx`。`doctor` 检查权重，`cleanup_ctd_pages` 记录实际运行 CTD 的页数。缺少文字蒙版的旧项目需在新工作目录运行 `extract`。
 
 ### 第 4 步：确定性 QA + 多模态视觉审查 + 定向增量返工（最多 2 轮）
 
 ```powershell
-& "<skill_dir>\manga-loc.cmd" qa -w "<work_dir>" -o "<output_dir>"
+& "<skill_dir>\manga-loc.cmd" qa -w "<work_dir>" -o "<work_dir>\render_out"
 ```
 
 1. **同时检查量化与画面**：
-   - 阅读 CLI 返回的 `qa_summary.json`（关注 `verdict`, `total_score`, `bubble_pass_rate_pct`, `hard_fail_count`, `semantic_split_pct`, `issues_to_fix`）。
-   - `cleanup_review_count > 0` 时，优先查看对应局部。用 `crop` 核查泡外标题的小注音、粗描边，以及横跨人脸或线稿的台词。
-   - 若生成了 `<output_dir>\qa_defects_sheet.png`，**直接看图**核对每个问题气泡的「原图 vs 成品」对比！
-   - 顺手浏览 `<output_dir>\rendered_sheets\rendered_sheet_*.jpg`，重点检查量化指标抓不到的视觉瑕疵：
-     - **气泡内是否残留未被消干净的原日文笔画/假名**（如细长气泡底部漏消的 `っ`/`ー`，若发现需优先检查该框是否被 OCR 截断，并在最终汇报里提醒用户或做补救）；
-     - 标题数字/人名是否有误、人物语气称呼是否连贯、页码是否完好、无关背景杂字是否漏标 `skip`。
+   - 阅读 `qa_summary.json`（关注 `verdict`, `total_score`, `bubble_pass_rate_pct`, `hard_fail_count`, `semantic_split_pct`, `issues_to_fix`）。
+   - QA 已内置**相邻画格隔离**（防止相邻格旁白触发误报溢出）、**原图元素遮挡检测**（`text_occludes_artwork` / `mild_occlusion`）与**相邻译文叠字检测**（`text_overlap`）。
+   - `cleanup_review_count > 0` 时，优先用 `crop` 核查对应局部。
+   - 若生成了 `<work_dir>\render_out\qa_defects_sheet.png`，**直接看图**核对每个问题气泡的「原图 vs 成品」对比。
+   - 顺手浏览 `<work_dir>\render_out\rendered_sheets\rendered_sheet_*.jpg`，重点检查：原日文残笔、同泡保留元素遮挡、手机屏/画内文字是否漏译或叠字、英文对白是否误翻、同段无框独白是否字号列首统一、跨卷译名与目录/题栏是否一致。
 2. **何时返工与收敛节奏（控制效率，避免过度折腾）**：
-   - 只要满足以下任一条件，执行一轮定向返工：`hard_fail_count > 0`、`bubble_pass_rate_pct < 92.0`、`semantic_split_pct > 8.0`、或视觉复核发现明显错译/排版瑕疵。
+   - 只要满足以下任一条件，执行一轮定向返工：`hard_fail_count > 0`、`cleanup_review_count > 0`、`bubble_pass_rate_pct < 92.0`、`semantic_split_pct > 8.0`、或视觉复核发现明显错译/排版瑕疵。
    - **禁止修改 `_work\bubble_masks` 等底层文件**（连体双气泡已由渲染器和 QA 引擎内置 Voronoi 自动分瓣）。
-   - 一旦达到 `hard_fail_count == 0`、`cleanup_review_count == 0`、`bubble_pass_rate_pct >= 92.0%`、`semantic_split_pct <= 6.0%` 且总览图无明显视觉问题，即视为验收达标并直接收敛交付，**最多执行 2 轮返工**，无需为把拆词率从 4% 压到 0% 而反复多轮试错。
-3. **可用的单气泡微调字段**（只需写进极小的 `<work_dir>\rework_r1.json` 补丁）：
-   - `zh`：精简译文 / 补充或调整 `|` 断句 / 修正误译或标点
-   - `skip`: `true`（把误检背景字/拟声词还原为原图）
-   - `style`: `"dialogue" | "shout" | "narration" | "title" | "dark_panel"`
-   - `direction`: `"v" | "h"`
-   - `font_scale`: `0.65`–`1.45`（例如溢出或偏挤设 `0.85–0.90`，强调字设 `1.15`）
-   - `offset_xy`: `[dx, dy]`（像素级微调位置）
-   - `stroke`: `"auto" | "white" | "black" | "none"` / `ink_color`: `"auto" | "black" | "white"`
-4. **增量秒级重渲与复检**（绝不重跑 `extract`！）：
+   - 一旦达到 `hard_fail_count == 0`、`cleanup_review_count == 0`、`bubble_pass_rate_pct >= 92.0%`、`semantic_split_pct <= 6.0%` 且总览图无明显视觉问题，即验收达标并直接收敛交付，**最多执行 2 轮返工**。
+3. **可用的单气泡微调与自定义补框字段**（写入极小的 `<work_dir>\rework_r1.json` 补丁）：
+   - `zh`：精简译文 / 补充或调整 `|` 断句 / 修正误译或补回 `♡`/`♥`
+   - `skip`: `true`（把误检背景字、拟声词或原图英文还原为原图；配合 `restore_raw: false` 可仅消字不回贴，供拆分自定义子框落版）
+   - `style`: `"dialogue" | "shout" | "narration" | "title" | "dark_panel" | "cute"`
+   - `direction`: `"v" | "h"` / `latin_mode`: `"auto" | "upright"`
+   - `font_scale`: `0.45`–`2.60` / `font_size`: 指定像素字号（整数）
+   - `angle`: `-90`–`+90`（顺时针旋转角度，用于斜气泡/斜手机屏）
+   - `layout_group`: 同组标签字符串（如 `"g1"`，设 `"none"` 可取消自动成组） / `group_align`: `"auto" | "top" | "keep_y"`
+   - `bbox_override` / `bbox`（新增 `id >= 101` 补框必填） / `use_bbox_only`: `true`（严控在框内不扩泡） / `erase`: `true`（仅新增补框需要消原字时设 `true`）
+   - `offset_xy`: `[dx, dy]` / `stroke`: `"auto" | "white" | "black" | "none"` / `ink_color`: `"auto" | "black" | "white"`
+4. **增量秒级重渲与复检**（中间图尚未清理时绝不重跑 `extract`；若已清理过历史中间图且人工后续指定返工某几页，可先对目标页跑 `extract --pages 066,072` 再渲染）：
 
 ```powershell
 & "<skill_dir>\manga-loc.cmd" merge-trans -t "<work_dir>\translations.json" -p "<work_dir>\rework_r1.json"
-& "<skill_dir>\manga-loc.cmd" render -w "<work_dir>" -t "<work_dir>\translations.json" -o "<output_dir>" --pages 066,072
-& "<skill_dir>\manga-loc.cmd" qa -w "<work_dir>" -o "<output_dir>"
+& "<skill_dir>\manga-loc.cmd" render -w "<work_dir>" -t "<work_dir>\translations.json" -o "<work_dir>\render_out" --pages 066,072
+& "<skill_dir>\manga-loc.cmd" qa -w "<work_dir>" -o "<work_dir>\render_out"
 ```
 
 - 最多执行 **2 轮**返工即收敛收尾，避免死循环。若极个别奇形怪状的极小槽位仍无法自动完美解决，记录进最终汇报即可。
 
-### 第 5 步：简洁交付汇报
+### 第 5 步：发布纯成品、清理中间图片与交付汇报（`finalize`）
 
-完成后向用户输出清晰结果摘要：
-- 成品目录 `<output_dir>\final`、透明文字层 `<output_dir>\text_layers`、译文 `<work_dir>\translations.json`、术语表 `<work_dir>\glossary.json`、QA 报告 `<output_dir>\qa_summary.json`；
-- 关键指标：总页数、已嵌气泡数 / 跳过还原数、QA 总分、气泡一次通过率（`BubblePass%`）、整页零人工率（`PageZeroTouch%`）、`HardFails`、语义拆词率；
-- 返工修复摘要（若有）及建议人工可选微调的极少数气泡（若有）。
+验收通过后，调用 `finalize` 将**仅限最终成品图（`final` 内容）**发布到 `<final_dir>`（默认同级 `熟肉` 目录），并自动清理 `work` 内全部中间图片（消字图、蒙版、透明文字层、预览拼图等），只保留轻量 JSON 元数据：
+
+```powershell
+& "<skill_dir>\manga-loc.cmd" finalize -w "<work_dir>" -o "<work_dir>\render_out" --final-dir "<final_dir>"
+```
+
+- 若为人工指定局部返工，可加 `--pages 066,072` 仅更新目标页成品并清理临时中间图；若用户明确要求保留透明文字层，加 `--keep-text-layers`。
+- 完成后向用户输出清晰结果摘要：
+  - 成品目录 `<final_dir>`（仅含最终成品图片）、保留的轻量元数据 `<work_dir>\translations.json` / `<work_dir>\glossary.json` / `<work_dir>\qa_summary.json` 及本次清理释放的空间；
+  - 关键指标：总页数、已嵌气泡数 / 跳过还原数、QA 总分、气泡一次通过率（`BubblePass%`）、整页零人工率（`PageZeroTouch%`）、`HardFails`、语义拆词率；
+  - 返工修复摘要（若有）及建议人工可选微调的极少数气泡（若有）；
+  - **人工要求返工时，必须直接附上 `finalize` 返回的 `published_files[*].markdown_link`（即每一张修改后成品图的完整绝对路径 `file:///` 超链接），方便人工直接从侧边栏预览**。
 
 ---
 
 ## 常用辅助命令：`crop` 局部高清核查
 
-对看不清日文小字或想放大确认排版细节的个别气泡，可导出「原图 | 消字图 | 成品图」高清三联特写：
+对看不清日文小字或想放大确认排版细节的个别气泡，可导出「原图 | 消字图 | 成品图」高清三联特写（斜气泡自动附加扶正图）：
 
 ```powershell
-& "<skill_dir>\manga-loc.cmd" crop -w "<work_dir>" -o "<output_dir>" --items 065:4,071:2 --out "<work_dir>\inspect_crop.png"
+& "<skill_dir>\manga-loc.cmd" crop -w "<work_dir>" -o "<work_dir>\render_out" --items 065:4,071:2 --out "<work_dir>\inspect_crop.png"
 ```

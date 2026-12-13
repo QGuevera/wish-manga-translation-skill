@@ -169,6 +169,12 @@ def resolve_font_paths(fonts_dir: Optional[Path] = None) -> Dict[str, Any]:
             Path(r"C:\Windows\Fonts\simsun.ttc"),
             Path(r"C:\Windows\Fonts\msyh.ttc"),
         ]
+        sys_cute = [
+            Path(r"C:\Windows\Fonts\SIMYOU.TTF"),
+            Path(r"C:\Windows\Fonts\STKAITI.TTF"),
+            Path(r"C:\Windows\Fonts\FZSTK.TTF"),
+            Path(r"C:\Windows\Fonts\msyh.ttc"),
+        ]
     elif sys_name == "darwin":
         sys_sans = [
             Path("/System/Library/Fonts/PingFang.ttc"),
@@ -180,6 +186,11 @@ def resolve_font_paths(fonts_dir: Optional[Path] = None) -> Dict[str, Any]:
         ]
         sys_serif = [
             Path("/System/Library/Fonts/Songti.ttc"),
+            Path("/System/Library/Fonts/PingFang.ttc"),
+        ]
+        sys_cute = [
+            Path("/System/Library/Fonts/Supplemental/Yuanti.ttc"),
+            Path("/Library/Fonts/Yuanti.ttc"),
             Path("/System/Library/Fonts/PingFang.ttc"),
         ]
     else:
@@ -196,6 +207,11 @@ def resolve_font_paths(fonts_dir: Optional[Path] = None) -> Dict[str, Any]:
         sys_serif = [
             Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
             Path("/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc"),
+            Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+        ]
+        sys_cute = [
+            Path("/usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Regular.ttf"),
+            Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"),
             Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
         ]
 
@@ -230,6 +246,15 @@ def resolve_font_paths(fonts_dir: Optional[Path] = None) -> Dict[str, Any]:
         ],
         sys_serif,
     )
+    cute, cute_rec = pick(
+        [
+            fdir / "LXGWWenKai-Medium.ttf",
+            fdir / "LXGWWenKai-Regular.ttf",
+            fdir / "cute.ttf",
+            fdir / "cute.otf",
+        ],
+        sys_cute + ([Path(reg)] if reg else []),
+    )
 
     return {
         "fonts": {
@@ -238,11 +263,13 @@ def resolve_font_paths(fonts_dir: Optional[Path] = None) -> Dict[str, Any]:
             "title": heavy,
             "narration": serif,
             "dark_panel": reg,
+            "cute": cute or reg,
         },
         "recommended_present": {
             "dialogue": reg_rec,
             "shout": heavy_rec,
             "narration": serif_rec,
+            "cute": cute_rec or bool(cute),
         },
         "fonts_dir": str(fdir),
     }

@@ -125,10 +125,30 @@ def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, s
         page_prob = probability[area]
         bubble = bubble_mask[area] > 127
         interior = (polygon > 0) & bubble
+        bx1, by1, bx2, by2 = region["bbox"]
+        x1, y1, _, _ = bounds
+        bbox_rect = np.zeros_like(polygon, dtype=bool)
+        bbox_rect[max(0, by1 - y1):max(0, by2 - y1), max(0, bx1 - x1):max(0, bx2 - x1)] = True
+        reg_angle = abs(float(region.get("angle") or 0.0))
+
         if region.get("has_bubble") and np.count_nonzero(interior) >= 0.65 * np.count_nonzero(polygon):
-            mask = changed_by_mtu[area] & guard & (bubble | (polygon > 0))
+            bbox_text = bbox_rect & bubble & (cv2.dilate((page_prob >= 35).astype(np.uint8), ellipse(3)) > 0)
+            mask = changed_by_mtu[area] & (guard | bbox_text) & (bubble | (polygon > 0))
             core = (page_prob >= 112) & (polygon > 0)
             route = "bubble"
+        elif region.get("has_bubble") and reg_angle >= 10.0 and np.count_nonzero(bbox_rect & bubble) >= 200:
+            # Tilted/diagonal speech bubble: restrict cleanup strictly to the enclosing bubble CC
+            n_b, b_lbl, b_st, _ = cv2.connectedComponentsWithStats((bubble & bbox_rect).astype(np.uint8), connectivity=8)
+            if n_b >= 2:
+                best_b = 1 + int(np.argmax(b_st[1:, cv2.CC_STAT_AREA]))
+                allowed_cc = b_lbl == best_b
+            else:
+                allowed_cc = bubble & bbox_rect
+            radius = min(6, max(3, round(width * 0.06)))
+            mask, core = stroke_mask(stroke_probability()[area], allowed_cc, radius)
+            mask |= changed_by_mtu[area] & allowed_cc & (page_prob >= 25)
+            guard = allowed_cc
+            route = "stroke"
         else:
             radius = min(5, max(2, round(width * 0.12)))
             mask, core = stroke_mask(stroke_probability()[area], guard, radius)

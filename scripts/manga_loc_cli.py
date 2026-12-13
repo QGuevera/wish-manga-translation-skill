@@ -15,6 +15,8 @@ Subcommands:
   qa           6-dimension quantitative acceptance check + actionable `qa_summary.json` +
                side-by-side Raw/Rendered defect contact sheet (`qa_defects_sheet.png`).
   crop         Generate high-res Raw|Clean|Rendered zoomed triptychs for specific `page:id`s.
+  finalize     Publish ONLY final images into `<final_dir>` (default `熟肉`), keep lightweight
+               JSON metadata in `work`, and clean up bulky intermediate images to save disk.
 """
 from __future__ import annotations
 
@@ -24,8 +26,10 @@ import json
 import math
 import platform
 import re
+import shutil
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,10 +47,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from config_loader import resolve_font_paths, resolve_runtime_config
 
-VALID_STYLES = {"dialogue", "shout", "narration", "title", "dark_panel"}
+VALID_STYLES = {"dialogue", "shout", "narration", "title", "dark_panel", "cute"}
 VALID_DIRS = {"v", "h"}
 VALID_STROKES = {"auto", "white", "black", "none"}
 VALID_INKS = {"auto", "black", "white"}
+VALID_GROUP_ALIGNS = {"auto", "top", "keep_y"}
+VALID_LATIN_MODES = {"auto", "upright"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
@@ -248,7 +254,155 @@ def _classify_bg_and_budget(
     return bg_type, style_hint, budget
 
 
-def _ocr_flags(jp: str, has_bubble: bool, bbox: List[int], page_h: int) -> List[str]:
+def _estimate_orig_font_and_angle(
+    lines: List[Any],
+    bbox: List[int],
+    direction: str,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Estimate original glyph size (px) and clockwise tilt angle (deg) from OCR line quads."""
+    import cv2
+    import numpy as np
+
+    minor_axes: List[float] = []
+    tilt_angles: List[float] = []
+    for poly in lines or []:
+        if not poly or len(poly) < 3:
+            continue
+        pts = np.asarray(poly, dtype=np.float32)
+        rect = cv2.minAreaRect(pts)
+        w, h = float(rect[1][0]), float(rect[1][1])
+        mn, mx = min(w, h), max(w, h)
+        if mn >= 4.0:
+            minor_axes.append(mn)
+        # Only estimate tilt angle on elongated quads (aspect >= 2.0)
+        if mn >= 6.0 and mx >= mn * 2.0 and len(pts) >= 4:
+            # Find longest edge vector (dx, dy)
+            edges = [pts[(i + 1) % len(pts)] - pts[i] for i in range(len(pts))]
+            long_e = max(edges, key=lambda v: float(v[0] * v[0] + v[1] * v[1]))
+            dx, dy = float(long_e[0]), float(long_e[1])
+            if direction == "v":
+                # Canonical vertical text axis points downward (0, +1)
+                if dy < 0:
+                    dx, dy = -dx, -dy
+                # Clockwise rotation from (0, +1): +x is CCW, -x is CW -> atan2(-dx, dy)
+                ang = math.degrees(math.atan2(-dx, dy))
+            else:
+                # Canonical horizontal text axis points rightward (+1, 0)
+                if dx < 0:
+                    dx, dy = -dx, -dy
+                # Clockwise rotation from (+1, 0): +y is CW -> atan2(dy, dx)
+                ang = math.degrees(math.atan2(dy, dx))
+            if -68.0 <= ang <= 68.0:
+                tilt_angles.append(ang)
+
+    orig_font_px = round(float(np.median(minor_axes)), 1) if minor_axes else None
+    angle_hint = None
+    if tilt_angles:
+        med_ang = float(np.median(tilt_angles))
+        if abs(med_ang) >= 2.5:
+            angle_hint = round(med_ang, 1)
+    return orig_font_px, angle_hint
+
+
+def _is_garbled_bubble_ocr(jp: str) -> bool:
+    """Detect broken/garbled OCR common inside heavily tilted/diagonal speech bubbles."""
+    norm = unicodedata.normalize("NFKC", jp).strip()
+    if not norm:
+        return False
+    # Suspicious programming/symbol characters rarely seen in manga dialogue
+    weird_syms = sum(1 for c in norm if c in "#{}[]<>\\|_^$@%*=+`")
+    if weird_syms >= 2 or (weird_syms >= 1 and len(norm) <= 6):
+        return True
+    # Mixed digits + ASCII letters + weird symbols (e.g. '#q44}') without forming a normal word
+    if re.search(r"[A-Za-z]", norm) and re.search(r"\d", norm) and weird_syms >= 1:
+        return True
+    return False
+
+
+def _annotate_tilted_bubbles(bmask: Any, parsed_regs: List[Dict[str, Any]]) -> None:
+    """Detect elongated diagonal speech bubbles (e.g. 54 deg) via bubble-mask PCA."""
+    import cv2
+    import numpy as np
+
+    if not parsed_regs:
+        return
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats((bmask > 127).astype(np.uint8), connectivity=8)
+    if n_cc < 2:
+        return
+    H, W = bmask.shape[:2]
+    cc_to_indices: Dict[int, List[int]] = {}
+    for idx, reg in enumerate(parsed_regs):
+        if not reg.get("has_bubble"):
+            continue
+        x1, y1, x2, y2 = reg["bbox"]
+        roi = cc_labels[max(0, y1):min(H, y2), max(0, x1):min(W, x2)]
+        if roi.size == 0:
+            continue
+        u, c = np.unique(roi, return_counts=True)
+        cands = [(int(cnt), int(uid)) for uid, cnt in zip(u, c) if uid != 0]
+        if cands:
+            best_cid = max(cands)[1]
+            cc_to_indices.setdefault(best_cid, []).append(idx)
+
+    for cid, idxs in cc_to_indices.items():
+        area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+        if area < 10000:
+            continue
+        ys, xs = np.nonzero(cc_labels == cid)
+        if xs.size < 200:
+            continue
+        step = max(1, xs.size // 4000)
+        pts = np.column_stack((xs[::step], ys[::step])).astype(np.float64)
+        pts_c = pts - pts.mean(axis=0, keepdims=True)
+        cov = (pts_c.T @ pts_c) / max(1, len(pts_c))
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        major_std = math.sqrt(max(1e-6, float(eigvals[1])))
+        minor_std = math.sqrt(max(1e-6, float(eigvals[0])))
+        aspect = major_std / minor_std
+        if aspect < 2.0:
+            continue
+        vx, vy = float(eigvecs[0, 1]), float(eigvecs[1, 1])
+        if vy < 0:
+            vx, vy = -vx, -vy
+        ang_v = math.degrees(math.atan2(-vx, vy))
+        if not (15.0 <= abs(ang_v) <= 75.0):
+            continue
+        bx = int(cc_stats[cid, cv2.CC_STAT_LEFT])
+        by = int(cc_stats[cid, cv2.CC_STAT_TOP])
+        bw = int(cc_stats[cid, cv2.CC_STAT_WIDTH])
+        bh = int(cc_stats[cid, cv2.CC_STAT_HEIGHT])
+        bubble_bbox = [bx, by, bx + bw, by + bh]
+        for ri in idxs:
+            reg = parsed_regs[ri]
+            flags = reg.setdefault("ocr_flags", [])
+            if "tilted_bubble_candidate" not in flags:
+                flags.append("tilted_bubble_candidate")
+            reg["angle_hint"] = round(ang_v, 1)
+            reg["bubble_bbox"] = bubble_bbox
+            if len(idxs) >= 2:
+                reg["_tilted_cc_id"] = cid
+
+
+def _is_foreign_english_text(jp: str) -> bool:
+    """Detect intentional English/Latin dialogue (even when MangaOCR outputs fullwidth Latin)."""
+    norm = unicodedata.normalize("NFKC", jp).strip()
+    if not norm:
+        return False
+    # If any hiragana, katakana, or CJK ideograph exists, it's not pure English dialogue
+    if re.search(r"[\u3040-\u30FF\u4E00-\u9FFF]", norm):
+        return False
+    latin = re.findall(r"[A-Za-z]", norm)
+    alnum = re.findall(r"[A-Za-z0-9]", norm)
+    return len(latin) >= 3 and (len(latin) / max(1, len(alnum))) >= 0.75
+
+
+def _ocr_flags(
+    jp: str,
+    has_bubble: bool,
+    bbox: List[int],
+    page_h: int,
+    orig_font_px: Optional[float] = None,
+) -> List[str]:
     flags: List[str] = []
     s = jp.strip()
     bw, bh = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
@@ -262,7 +416,45 @@ def _ocr_flags(jp: str, has_bubble: bool, bbox: List[int], page_h: int) -> List[
         flags.append("suspicious_ocr_repeat")
     if not s:
         flags.append("empty_ocr")
+    if _is_foreign_english_text(s):
+        flags.append("foreign_english_candidate")
+    if has_bubble and _is_garbled_bubble_ocr(s):
+        flags.append("garbled_ocr_candidate")
+    base_body = max(14.0, page_h * 0.0215)
+    if orig_font_px is not None and orig_font_px >= base_body * 1.90:
+        flags.append("large_emphasis_candidate")
     return flags
+
+
+def _discover_series_glossaries(in_dir: Path, work_dir: Path) -> List[str]:
+    """Look for existing volume/series glossaries in parent or sibling volume directories."""
+    found: List[Path] = []
+    seen: set[str] = set()
+
+    def add_if(p: Path) -> None:
+        if p.is_file():
+            rp = str(p.resolve())
+            if rp not in seen:
+                seen.add(rp)
+                found.append(p.resolve())
+
+    for base in (work_dir, in_dir.parent, in_dir.parent.parent):
+        if base and base.exists():
+            add_if(base / "series_glossary.json")
+            add_if(base / "glossary.json")
+            add_if(base / "work" / "glossary.json")
+
+    series_root = in_dir.parent.parent
+    if series_root.is_dir():
+        try:
+            for sib in sorted(series_root.iterdir(), key=lambda x: natural_key(x.name)):
+                if not sib.is_dir() or sib.resolve() == in_dir.parent.resolve():
+                    continue
+                add_if(sib / "work" / "glossary.json")
+                add_if(sib / "glossary.json")
+        except Exception:
+            pass
+    return [str(p) for p in found[:12]]
 
 
 def _get_visual_backend(rt: Dict[str, Any]) -> Any:
@@ -370,8 +562,9 @@ def cmd_extract(args: argparse.Namespace) -> None:
                 direction = "h" if (x2 - x1) > (y2 - y1) * 1.35 else "v"
             bg_type, style_hint, char_budget = _classify_bg_and_budget(clean_rgb, bmask, bbox, has_bubble, H)
             jp_text = str(r.get("text", "")).strip()
-            oflags = _ocr_flags(jp_text, has_bubble, bbox, H)
-            parsed_regs.append({
+            orig_font_px, angle_hint = _estimate_orig_font_and_angle(lines, bbox, direction)
+            oflags = _ocr_flags(jp_text, has_bubble, bbox, H, orig_font_px=orig_font_px)
+            reg_entry: Dict[str, Any] = {
                 "jp": jp_text,
                 "bbox": bbox,
                 "lines": lines,
@@ -383,14 +576,29 @@ def cmd_extract(args: argparse.Namespace) -> None:
                 "ocr_flags": oflags,
                 "fg_colors": r.get("fg_colors", [0, 0, 0]),
                 "bg_colors": r.get("bg_colors", [255, 255, 255]),
-            })
+            }
+            if orig_font_px is not None:
+                reg_entry["orig_font_px"] = orig_font_px
+            if angle_hint is not None:
+                reg_entry["angle_hint"] = angle_hint
+            parsed_regs.append(reg_entry)
 
+        _annotate_tilted_bubbles(bmask, parsed_regs)
         sorted_regs, panels = sort_regions_reading_order(raw_rgb, parsed_regs)
+
+        tilted_cc_to_ids: Dict[int, List[int]] = {}
+        for idx, r in enumerate(sorted_regs, 1):
+            r["id"] = idx
+            tcc = r.pop("_tilted_cc_id", None)
+            if tcc is not None:
+                tilted_cc_to_ids.setdefault(tcc, []).append(idx)
+                r["_tcc_ref"] = tcc
 
         page_llm_items = []
         page_manifest_regs = []
+        base_body_h = max(14.0, H * 0.0215)
         for idx, r in enumerate(sorted_regs, 1):
-            r["id"] = idx
+            tcc_ref = r.pop("_tcc_ref", None)
             x1, y1, x2, y2 = r["bbox"]
             total_regions += 1
             if not r["has_bubble"]:
@@ -410,6 +618,15 @@ def cmd_extract(args: argparse.Namespace) -> None:
                 "char_budget": r["char_budget"],
                 "bbox_norm": [round(x1 / W, 3), round(y1 / H, 3), round(x2 / W, 3), round(y2 / H, 3)],
             }
+            if r.get("orig_font_px") is not None:
+                item_llm["orig_font_px"] = r["orig_font_px"]
+                item_llm["orig_font_ratio"] = round(float(r["orig_font_px"]) / base_body_h, 2)
+            if r.get("angle_hint") is not None:
+                item_llm["angle_hint"] = r["angle_hint"]
+            if r.get("bubble_bbox") is not None:
+                item_llm["bubble_bbox"] = r["bubble_bbox"]
+            if tcc_ref is not None and len(tilted_cc_to_ids.get(tcc_ref, [])) >= 2:
+                item_llm["shared_tilted_bubble_ids"] = tilted_cc_to_ids[tcc_ref]
             if r["ocr_flags"]:
                 item_llm["ocr_flags"] = r["ocr_flags"]
             page_llm_items.append(item_llm)
@@ -438,6 +655,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
     ocr_work_path.write_text(json.dumps(ocr_work, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    discovered_glossaries = _discover_series_glossaries(in_dir, work_dir)
     emit_json({
         "status": "ok",
         "command": "extract",
@@ -452,6 +670,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
         "project_manifest_json": str(manifest_path),
         "preview_sheets": sheet_paths,
         "ocr_preview_dir": str(preview_dir),
+        "discovered_glossaries": discovered_glossaries,
     })
 
 
@@ -515,6 +734,87 @@ def cmd_merge_trans(args: argparse.Namespace) -> None:
     })
 
 
+def _is_valid_bbox(val: Any) -> bool:
+    return (
+        isinstance(val, (list, tuple))
+        and len(val) == 4
+        and all(isinstance(v, (int, float)) for v in val)
+        and float(val[2]) > float(val[0])
+        and float(val[3]) > float(val[1])
+    )
+
+
+def _load_glossary_rules(work_dir: Path, manifest: Dict[str, Any], explicit_path: Optional[str]) -> Dict[str, Any]:
+    """Load canonical_terms, forbidden_variants, and pinned_lines from glossary JSON(s)."""
+    paths: List[Path] = []
+    if explicit_path:
+        p = Path(explicit_path).resolve()
+        if not p.is_file():
+            raise SystemExit(f"Glossary file not found: {p}")
+        paths.append(p)
+    else:
+        src_dir = Path(manifest.get("source_dir", "")) if manifest.get("source_dir") else None
+        for cand in [
+            src_dir.parent.parent / "series_glossary.json" if src_dir else None,
+            src_dir.parent / "series_glossary.json" if src_dir else None,
+            src_dir.parent.parent / "glossary.json" if src_dir else None,
+            work_dir / "glossary.json",
+        ]:
+            if cand is not None and cand.is_file() and cand.resolve() not in paths:
+                paths.append(cand.resolve())
+
+    canonical: Dict[str, List[str]] = {}
+    forbidden: Dict[str, List[str]] = {}
+    pinned: Dict[Tuple[str, int], str] = {}
+    loaded_files: List[str] = []
+
+    for gp in paths:
+        try:
+            data = json.loads(gp.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        loaded_files.append(str(gp))
+        ct = data.get("canonical_terms")
+        if isinstance(ct, dict):
+            for k, v in ct.items():
+                ks = str(k).strip()
+                if not ks:
+                    continue
+                if isinstance(v, list):
+                    vals = [str(x).strip() for x in v if str(x).strip()]
+                else:
+                    vs = str(v).strip()
+                    vals = [vs] if vs else []
+                if vals:
+                    canonical[ks] = vals
+        fv = data.get("forbidden_variants")
+        if isinstance(fv, dict):
+            for k, v in fv.items():
+                vals = [str(x).strip() for x in (v if isinstance(v, list) else [v]) if str(x).strip()]
+                if vals:
+                    forbidden[str(k).strip()] = vals
+        elif isinstance(fv, list):
+            vals = [str(x).strip() for x in fv if str(x).strip()]
+            if vals:
+                forbidden["*"] = forbidden.get("*", []) + vals
+        pl = data.get("pinned_lines")
+        if isinstance(pl, list):
+            for entry in pl:
+                if not isinstance(entry, dict):
+                    continue
+                if "page" in entry and "id" in entry and "zh" in entry:
+                    pinned[(str(entry["page"]).strip(), int(entry["id"]))] = str(entry["zh"]).strip()
+
+    return {
+        "files": loaded_files,
+        "canonical_terms": canonical,
+        "forbidden_variants": forbidden,
+        "pinned_lines": pinned,
+    }
+
+
 def cmd_validate(args: argparse.Namespace) -> None:
     from qa_engine import JP_KANA_RE, MARKUP_LEAK_RE
 
@@ -522,10 +822,101 @@ def cmd_validate(args: argparse.Namespace) -> None:
     trans_path = Path(args.translations).resolve()
     manifest = _load_project_manifest(work_dir)
     trans_pages = _normalize_trans_payload(json.loads(trans_path.read_text(encoding="utf-8-sig")))
+    glossary = _load_glossary_rules(work_dir, manifest, getattr(args, "glossary", None))
+    strict_glossary = bool(getattr(args, "strict_glossary", False))
 
     errors: List[Dict[str, Any]] = []
     warnings: List[Dict[str, Any]] = []
-    stats = {"pages_expected": len(manifest["pages"]), "pages_present": 0, "translated": 0, "skipped": 0, "missing": 0}
+    stats = {
+        "pages_expected": len(manifest["pages"]),
+        "pages_present": 0,
+        "translated": 0,
+        "skipped": 0,
+        "missing": 0,
+        "custom_regions": 0,
+    }
+
+    def _validate_item_fields(pid: str, bid: int, ti: Dict[str, Any], zh: str, jp: str, budget: Optional[int]) -> None:
+        zh_clean = zh.replace("|", "")
+        if JP_KANA_RE.search(zh_clean):
+            errors.append({"page_id": pid, "id": bid, "error": "untranslated_jp_kana", "zh": zh})
+        if MARKUP_LEAK_RE.search(zh_clean):
+            errors.append({"page_id": pid, "id": bid, "error": "markup_leak", "zh": zh})
+        if "style" in ti and ti["style"] is not None and ti["style"] not in VALID_STYLES:
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_style: {ti['style']}"})
+        if "direction" in ti and ti["direction"] is not None and ti["direction"] not in VALID_DIRS:
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_direction: {ti['direction']}"})
+        if "stroke" in ti and ti["stroke"] is not None and str(ti["stroke"]).lower() not in VALID_STROKES:
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_stroke: {ti['stroke']}"})
+        if "ink_color" in ti and ti["ink_color"] is not None and str(ti["ink_color"]).lower() not in VALID_INKS:
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_ink_color: {ti['ink_color']}"})
+        if "group_align" in ti and ti["group_align"] is not None and str(ti["group_align"]).lower() not in VALID_GROUP_ALIGNS:
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_group_align: {ti['group_align']}"})
+        if "latin_mode" in ti and ti["latin_mode"] is not None and str(ti["latin_mode"]).lower() not in VALID_LATIN_MODES:
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_latin_mode: {ti['latin_mode']}"})
+        if "angle" in ti and ti["angle"] is not None:
+            try:
+                ang = float(ti["angle"])
+                if not (-90.0 <= ang <= 90.0):
+                    errors.append({"page_id": pid, "id": bid, "error": f"angle_out_of_range: {ang}"})
+            except Exception:
+                errors.append({"page_id": pid, "id": bid, "error": f"invalid_angle: {ti['angle']}"})
+        if "bbox_override" in ti and ti["bbox_override"] is not None and not _is_valid_bbox(ti["bbox_override"]):
+            errors.append({"page_id": pid, "id": bid, "error": f"invalid_bbox_override: {ti['bbox_override']}"})
+
+        if budget is not None and len(zh_clean) > max(12, int(round(budget * 1.85))):
+            warnings.append({
+                "page_id": pid,
+                "id": bid,
+                "warning": "over_char_budget",
+                "zh_len": len(zh_clean),
+                "char_budget": budget,
+                "zh": zh,
+            })
+
+        # Cross-volume glossary & pinned-line enforcement
+        jp_norm = unicodedata.normalize("NFKC", jp)
+        for src_term, allowed_zhs in glossary["canonical_terms"].items():
+            src_norm = unicodedata.normalize("NFKC", src_term)
+            if src_norm and src_norm in jp_norm and not any(az in zh_clean for az in allowed_zhs):
+                msg = {
+                    "page_id": pid,
+                    "id": bid,
+                    "term_jp": src_term,
+                    "expected_zh": allowed_zhs,
+                    "zh": zh,
+                }
+                if strict_glossary:
+                    errors.append(dict(msg, error="glossary_mismatch"))
+                else:
+                    warnings.append(dict(msg, warning="glossary_mismatch"))
+
+        for src_key, bad_list in glossary["forbidden_variants"].items():
+            if src_key != "*" and unicodedata.normalize("NFKC", src_key) not in jp_norm:
+                continue
+            for bad in bad_list:
+                if bad and bad in zh_clean:
+                    errors.append({
+                        "page_id": pid,
+                        "id": bid,
+                        "error": "forbidden_term_variant",
+                        "forbidden": bad,
+                        "zh": zh,
+                    })
+
+        # Check pinned line (supports matching stripped leading zeros like "004" vs "4")
+        pid_num = pid.lstrip("0") or "0" if pid.isdigit() else pid
+        for (p_key, p_id), expected_line in glossary["pinned_lines"].items():
+            pk_num = p_key.lstrip("0") or "0" if p_key.isdigit() else p_key
+            if (p_key == pid or pk_num == pid_num) and p_id == bid:
+                if zh_clean != expected_line.replace("|", ""):
+                    errors.append({
+                        "page_id": pid,
+                        "id": bid,
+                        "error": "pinned_line_mismatch",
+                        "expected_zh": expected_line,
+                        "zh": zh,
+                    })
 
     for pid, pinfo in manifest["pages"].items():
         if pid not in trans_pages:
@@ -535,9 +926,20 @@ def cmd_validate(args: argparse.Namespace) -> None:
         stats["pages_present"] += 1
         t_by_id = {int(it["id"]): it for it in trans_pages[pid] if "id" in it}
         expected_ids = {int(r["id"]) for r in pinfo["regions"]}
-        unknown_ids = sorted(set(t_by_id.keys()) - expected_ids)
+        extra_ids = sorted(set(t_by_id.keys()) - expected_ids)
+        unknown_ids = []
+        for eid in extra_ids:
+            ti = t_by_id[eid]
+            if _is_valid_bbox(ti.get("bbox")) or _is_valid_bbox(ti.get("bbox_override")):
+                if ti.get("skip") is True or not str(ti.get("zh", "")).strip():
+                    continue
+                stats["custom_regions"] += 1
+                stats["translated"] += 1
+                _validate_item_fields(pid, eid, ti, str(ti["zh"]).strip(), str(ti.get("jp", "")), None)
+            else:
+                unknown_ids.append(eid)
         if unknown_ids:
-            warnings.append({"page_id": pid, "warning": f"unknown_ids: {unknown_ids}"})
+            warnings.append({"page_id": pid, "warning": f"unknown_ids_without_bbox: {unknown_ids}"})
 
         for r in pinfo["regions"]:
             bid = int(r["id"])
@@ -550,37 +952,15 @@ def cmd_validate(args: argparse.Namespace) -> None:
                 stats["skipped"] += 1
                 continue
             zh = str(ti["zh"]).strip()
-            zh_clean = zh.replace("|", "")
             stats["translated"] += 1
-            if JP_KANA_RE.search(zh_clean):
-                errors.append({"page_id": pid, "id": bid, "error": "untranslated_jp_kana", "zh": zh})
-            if MARKUP_LEAK_RE.search(zh_clean):
-                errors.append({"page_id": pid, "id": bid, "error": "markup_leak", "zh": zh})
-            if "style" in ti and ti["style"] not in VALID_STYLES:
-                errors.append({"page_id": pid, "id": bid, "error": f"invalid_style: {ti['style']}"})
-            if "direction" in ti and ti["direction"] not in VALID_DIRS:
-                errors.append({"page_id": pid, "id": bid, "error": f"invalid_direction: {ti['direction']}"})
-            if "stroke" in ti and str(ti["stroke"]).lower() not in VALID_STROKES:
-                errors.append({"page_id": pid, "id": bid, "error": f"invalid_stroke: {ti['stroke']}"})
-            if "ink_color" in ti and str(ti["ink_color"]).lower() not in VALID_INKS:
-                errors.append({"page_id": pid, "id": bid, "error": f"invalid_ink_color: {ti['ink_color']}"})
-
-            budget = int(r.get("char_budget", 20))
-            if len(zh_clean) > max(12, int(round(budget * 1.85))):
-                warnings.append({
-                    "page_id": pid,
-                    "id": bid,
-                    "warning": "over_char_budget",
-                    "zh_len": len(zh_clean),
-                    "char_budget": budget,
-                    "zh": zh,
-                })
+            _validate_item_fields(pid, bid, ti, zh, str(r.get("jp", "")), int(r.get("char_budget", 20)))
 
     ok = len(errors) == 0
     emit_json({
         "status": "ok" if ok else "failed",
         "command": "validate",
         "valid": ok,
+        "glossary_files": glossary["files"],
         "stats": stats,
         "error_count": len(errors),
         "warning_count": len(warnings),
@@ -591,9 +971,27 @@ def cmd_validate(args: argparse.Namespace) -> None:
         sys.exit(2)
 
 
+_RENDER_OVERRIDE_KEYS = (
+    "direction",
+    "style",
+    "font_scale",
+    "font_size",
+    "offset_xy",
+    "stroke",
+    "ink_color",
+    "bbox_override",
+    "use_bbox_only",
+    "angle",
+    "layout_group",
+    "group_align",
+    "latin_mode",
+)
+
+
 def _select_render_regions(regions, translations):
     edits = {int(item["id"]): item for item in translations if "id" in item}
-    active, erase_ids = [], []
+    manifest_ids = {int(r["id"]) for r in regions}
+    active, erase_ids, custom_cleanup = [], [], []
     for region in regions:
         bid = int(region["id"])
         edit = edits.get(bid, {})
@@ -603,19 +1001,62 @@ def _select_render_regions(regions, translations):
                 erase_ids.append(bid)
             continue
         item = dict(region, translation=translation)
-        for key in ("direction", "style", "font_scale", "offset_xy", "stroke", "ink_color", "bbox_override"):
+        for key in _RENDER_OVERRIDE_KEYS:
             if edit.get(key) is not None:
                 item[key] = edit[key]
         active.append(item)
         erase_ids.append(bid)
-    return active, erase_ids
+
+    # Support custom/supplement regions (missed phone screens, diagonal bubbles, split bilingual/L-shape titles)
+    for bid in sorted(set(edits.keys()) - manifest_ids):
+        edit = edits[bid]
+        translation = str(edit.get("zh", "")).strip()
+        if edit.get("skip") is True or not translation:
+            continue
+        bbox = edit.get("bbox_override") if _is_valid_bbox(edit.get("bbox_override")) else edit.get("bbox")
+        if not _is_valid_bbox(bbox):
+            continue
+        bbox_int = [int(round(float(v))) for v in bbox]
+        bw = max(1, bbox_int[2] - bbox_int[0])
+        bh = max(1, bbox_int[3] - bbox_int[1])
+        has_bubble = bool(edit.get("in_bubble", edit.get("has_bubble", False)))
+        default_dir = "h" if bw > bh * 1.25 else "v"
+        item = {
+            "id": bid,
+            "jp": str(edit.get("jp", "")),
+            "bbox": bbox_int,
+            "lines": [],
+            "has_bubble": has_bubble,
+            "use_bbox_only": bool(edit.get("use_bbox_only", not has_bubble)),
+            "direction": edit.get("direction") or default_dir,
+            "style": edit.get("style") or "dialogue",
+            "translation": translation,
+            "custom": True,
+        }
+        for key in _RENDER_OVERRIDE_KEYS:
+            if edit.get(key) is not None:
+                item[key] = edit[key]
+        active.append(item)
+        if edit.get("erase") is True:
+            cc_item = {
+                "id": bid,
+                "bbox": bbox_int,
+                "lines": [],
+                "has_bubble": has_bubble,
+            }
+            if edit.get("angle") is not None:
+                cc_item["angle"] = float(edit["angle"])
+            custom_cleanup.append(cc_item)
+            erase_ids.append(bid)
+
+    return active, erase_ids, custom_cleanup
 
 
 def _cleanup_key(page, config_and_code):
     digest = config_and_code.copy()
     for name in ("raw_path", "clean_path", "mask_path", "text_mask_path"):
         digest.update(hashlib.sha256(Path(page[name]).read_bytes()).digest())
-    geometry = [[r["id"], r["bbox"], r.get("lines"), r.get("has_bubble")] for r in page["regions"]]
+    geometry = [[r["id"], r["bbox"], r.get("lines"), r.get("has_bubble"), r.get("angle")] for r in page["regions"]]
     digest.update(json.dumps([page["erase_ids"], geometry], separators=(",", ":")).encode("utf-8"))
     return digest.hexdigest()
 
@@ -657,10 +1098,12 @@ def cmd_render(args: argparse.Namespace) -> None:
     requests = {}
     for page_id in target_pages:
         pinfo = manifest["pages"][page_id]
-        active, erase_ids = _select_render_regions(pinfo["regions"], trans_pages.get(page_id, []))
+        active, erase_ids, custom_cleanup = _select_render_regions(pinfo["regions"], trans_pages.get(page_id, []))
         selections[page_id] = active
-        skipped_bubbles += len(pinfo["regions"]) - len(active)
-        requests[page_id] = dict(pinfo, erase_ids=erase_ids)
+        manifest_active_cnt = sum(1 for r in active if not r.get("custom"))
+        skipped_bubbles += len(pinfo["regions"]) - manifest_active_cnt
+        cleanup_regions = list(pinfo["regions"]) + custom_cleanup
+        requests[page_id] = dict(pinfo, regions=cleanup_regions, erase_ids=erase_ids)
 
     config_path = work_dir / "extract_config.json"
     runtime = resolve_runtime_config({"backend": manifest["backend"], "mtu_dir": manifest.get("mtu_dir"),
@@ -707,7 +1150,7 @@ def cmd_render(args: argparse.Namespace) -> None:
             result = selective[page_id]
             held = result["held"]
             review = [{"page": page_id, "id": r["id"], "bbox": r["bbox"], "reason": held[str(r["id"])]}
-                      for r in pinfo["regions"] if str(r["id"]) in held]
+                      for r in requests[page_id]["regions"] if str(r["id"]) in held]
             active_regs = [r for r in selections[page_id] if str(r["id"]) not in held]
 
             out_rgb, text_rgba, pmeta = renderer.render_page(clean_rgb, bmask, active_regs)
@@ -844,56 +1287,256 @@ def cmd_crop(args: argparse.Namespace) -> None:
     if not targets:
         raise SystemExit("Provide --items as comma-separated page:id pairs, e.g. 064:3,072:5")
 
-    tile_w, tile_h = 340, 300
+    gt_fallback = {}
+    if out_dir and (out_dir / "active_gt.json").is_file():
+        try:
+            gt_fallback = json.loads((out_dir / "active_gt.json").read_text(encoding="utf-8-sig")).get("pages", {})
+        except Exception:
+            gt_fallback = {}
+
+    resolved_targets: List[Tuple[str, int, Dict[str, Any], Dict[str, Any], float]] = []
+    any_tilted = False
+    for pid, bid in targets:
+        pinfo = manifest["pages"].get(pid)
+        if not pinfo:
+            continue
+        reg = next((r for r in pinfo["regions"] if int(r["id"]) == bid), None)
+        if not reg and pid in gt_fallback:
+            reg = next((r for r in gt_fallback[pid].get("regions", []) if int(r["id"]) == bid), None)
+        if not reg:
+            continue
+        ang = float(reg.get("angle") or reg.get("angle_hint") or 0.0)
+        if abs(ang) >= 15.0:
+            any_tilted = True
+        resolved_targets.append((pid, bid, pinfo, reg, ang))
+
+    has_final = bool(out_dir and (out_dir / "final").exists())
+    tile_w, tile_h = (440, 440) if any_tilted else (340, 300)
     hdr_h = 34
-    cols = 3 if out_dir and (out_dir / "final").exists() else 2
+    cols = (3 if has_final else 2) + (1 if any_tilted else 0)
     row_w = cols * tile_w + (cols - 1) * 10
     pad = 12
-    canvas = Image.new("RGB", (row_w + 2 * pad, len(targets) * (tile_h + hdr_h + pad) + pad), (244, 246, 250))
+    canvas = Image.new("RGB", (row_w + 2 * pad, max(1, len(resolved_targets)) * (tile_h + hdr_h + pad) + pad), (244, 246, 250))
     draw = ImageDraw.Draw(canvas)
     f_hdr = _load_ui_font(15)
 
-    def crop_fit(im: Image.Image, bbox: List[int]) -> Image.Image:
+    def crop_fit(im: Image.Image, bbox: List[int], rotate_ccw: float = 0.0) -> Image.Image:
         W, H = im.size
         x1, y1, x2, y2 = bbox
-        m = max(32, int(max(x2 - x1, y2 - y1) * 0.55))
+        m = max(32, int(max(x2 - x1, y2 - y1) * (0.18 if abs(rotate_ccw) >= 15.0 else 0.55)))
         c = im.crop((max(0, x1 - m), max(0, y1 - m), min(W, x2 + m), min(H, y2 + m)))
+        if abs(rotate_ccw) >= 15.0:
+            c = c.rotate(rotate_ccw, expand=True, resample=Image.Resampling.BICUBIC, fillcolor=(240, 240, 240))
         s = min(tile_w / max(1, c.width), tile_h / max(1, c.height))
         c = c.resize((max(1, int(c.width * s)), max(1, int(c.height * s))), Image.Resampling.LANCZOS)
         bg = Image.new("RGB", (tile_w, tile_h), (228, 230, 236))
         bg.paste(c, ((tile_w - c.width) // 2, (tile_h - c.height) // 2))
         return bg
 
-    for idx, (pid, bid) in enumerate(targets):
-        pinfo = manifest["pages"].get(pid)
-        if not pinfo:
-            continue
-        reg = next((r for r in pinfo["regions"] if int(r["id"]) == bid), None)
-        if not reg:
-            continue
+    for idx, (pid, bid, pinfo, reg, ang) in enumerate(resolved_targets):
         oy = pad + idx * (tile_h + hdr_h + pad)
         draw.rectangle((pad, oy, pad + row_w, oy + hdr_h), fill=(38, 45, 58))
+        ang_lbl = f" | angle={ang:+.1f} (upright shown)" if abs(ang) >= 15.0 else ""
         draw.text(
             (pad + 8, oy + 7),
-            f"{pid} #{bid} | in_bubble={reg['has_bubble']} | jp={reg['jp'][:28]}",
+            f"{pid} #{bid} | in_bubble={reg['has_bubble']} | jp={reg['jp'][:24]}{ang_lbl}",
             fill=(255, 255, 255),
             font=f_hdr,
         )
+        crop_bb = reg.get("bubble_bbox") if (abs(ang) >= 15.0 and _is_valid_bbox(reg.get("bubble_bbox"))) else reg["bbox"]
         raw_im = Image.open(pinfo["raw_path"]).convert("RGB")
         clean = out_dir / "effective_clean" / f"{pid}.png" if out_dir is not None else None
         cln_im = Image.open(clean if clean is not None and clean.is_file() else pinfo["clean_path"]).convert("RGB")
-        canvas.paste(crop_fit(raw_im, reg["bbox"]), (pad, oy + hdr_h))
-        canvas.paste(crop_fit(cln_im, reg["bbox"]), (pad + tile_w + 10, oy + hdr_h))
-        if cols == 3 and out_dir is not None:
+        col_i = 0
+        canvas.paste(crop_fit(raw_im, crop_bb), (pad + col_i * (tile_w + 10), oy + hdr_h))
+        col_i += 1
+        if any_tilted:
+            canvas.paste(crop_fit(raw_im, crop_bb, rotate_ccw=ang if abs(ang) >= 15.0 else 0.0), (pad + col_i * (tile_w + 10), oy + hdr_h))
+            col_i += 1
+        canvas.paste(crop_fit(cln_im, crop_bb), (pad + col_i * (tile_w + 10), oy + hdr_h))
+        col_i += 1
+        if has_final and out_dir is not None:
             ren_p = out_dir / "final" / f"{pid}.png"
             if ren_p.exists():
                 ren_im = Image.open(ren_p).convert("RGB")
-                canvas.paste(crop_fit(ren_im, reg["bbox"]), (pad + 2 * (tile_w + 10), oy + hdr_h))
+                canvas.paste(crop_fit(ren_im, crop_bb), (pad + col_i * (tile_w + 10), oy + hdr_h))
 
     out_png = Path(args.out).resolve()
     out_png.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_png)
     emit_json({"status": "ok", "command": "crop", "crop_image": str(out_png), "items": len(targets)})
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for f in path.rglob("*"):
+        if f.is_file():
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def cmd_finalize(args: argparse.Namespace) -> None:
+    """Publish ONLY final localized images into `<final_dir>` (default `熟肉`) and clean up intermediate images."""
+    work_dir = Path(args.work).resolve()
+    manifest_path = work_dir / "project_manifest.json"
+    source_dir: Optional[Path] = None
+    if manifest_path.is_file():
+        try:
+            m = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            if m.get("source_dir"):
+                source_dir = Path(m["source_dir"]).resolve()
+        except Exception:
+            source_dir = None
+
+    if args.output:
+        render_out = Path(args.output).resolve()
+    elif (work_dir / "render_out" / "final").is_dir():
+        render_out = (work_dir / "render_out").resolve()
+    else:
+        render_out = work_dir
+
+    if args.final_dir:
+        final_dir = Path(args.final_dir).resolve()
+    elif source_dir is not None and source_dir.name.lower() in ("生肉", "raw", "raws"):
+        final_dir = (source_dir.parent / "熟肉").resolve()
+    else:
+        final_dir = (work_dir.parent / "熟肉").resolve()
+
+    if source_dir is not None and final_dir == source_dir:
+        raise SystemExit(f"Refusing to publish into raw source directory: {final_dir}")
+    if final_dir == work_dir:
+        raise SystemExit(f"Refusing to publish flat final images into work directory: {final_dir}")
+
+    final_src = render_out / "final"
+    if not final_src.is_dir():
+        raise SystemExit(f"Rendered final directory not found: {final_src}. Run `manga-loc render` first.")
+
+    src_imgs = sorted(
+        [p for p in final_src.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
+        key=lambda p: natural_key(p.name),
+    )
+    if args.pages:
+        wanted = set(parse_page_filter(args.pages, [p.stem for p in src_imgs]))
+        src_imgs = [p for p in src_imgs if p.stem in wanted]
+    if not src_imgs:
+        raise SystemExit(f"No rendered final images found in {final_src}")
+
+    final_dir.mkdir(parents=True, exist_ok=True)
+    published: List[Dict[str, str]] = []
+    for img in src_imgs:
+        dst = final_dir / img.name
+        if img.resolve() != dst.resolve():
+            shutil.copy2(img, dst)
+        posix_path = str(dst).replace("\\", "/")
+        uri = f"file:///{posix_path.lstrip('/')}"
+        published.append({
+            "page": img.stem,
+            "path": str(dst),
+            "markdown_link": f"[{dst.name}]({uri})",
+        })
+
+    # Keep lightweight JSON metadata inside work_dir before cleaning render_out
+    if render_out != work_dir and work_dir.is_dir():
+        for jname in ("qa_summary.json", "qa_report.json", "active_gt.json", "layout_meta.json"):
+            src_j = render_out / jname
+            if src_j.is_file():
+                shutil.copy2(src_j, work_dir / jname)
+
+    cleaned_bytes = 0
+    cleaned_paths: List[str] = []
+    if not args.no_cleanup:
+        protected_roots = {final_dir}
+        if source_dir is not None:
+            protected_roots.add(source_dir)
+
+        def _safe_remove(target: Path) -> None:
+            nonlocal cleaned_bytes
+            if not target.exists():
+                return
+            t_res = target.resolve()
+            for pr in protected_roots:
+                if t_res == pr or pr in t_res.parents:
+                    return
+            sz = _dir_size_bytes(t_res)
+            if t_res.is_dir():
+                shutil.rmtree(t_res, ignore_errors=True)
+            else:
+                try:
+                    t_res.unlink()
+                except OSError:
+                    return
+            cleaned_bytes += sz
+            cleaned_paths.append(str(t_res))
+
+        work_img_dirs = [
+            "clean",
+            "raw_stage",
+            "mtu_stage_out",
+            "bubble_masks",
+            "text_masks",
+            "ocr_preview",
+            "preview_sheets",
+            "effective_clean",
+            "rendered_sheets",
+        ]
+        if not args.keep_text_layers:
+            work_img_dirs.append("text_layers")
+
+        for dname in work_img_dirs:
+            _safe_remove(work_dir / dname)
+        for f in list(work_dir.iterdir()):
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
+                _safe_remove(f)
+
+        if render_out != work_dir and render_out.exists() and render_out not in protected_roots:
+            ro_img_dirs = ["effective_clean", "rendered_sheets", "final"]
+            if not args.keep_text_layers:
+                ro_img_dirs.append("text_layers")
+            for dname in ro_img_dirs:
+                _safe_remove(render_out / dname)
+            for f in list(render_out.iterdir()):
+                if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
+                    _safe_remove(f)
+            # Remove redundant copied JSONs in render_out if inside work_dir
+            if work_dir in render_out.parents:
+                for jname in ("qa_summary.json", "qa_report.json", "active_gt.json", "layout_meta.json"):
+                    if (work_dir / jname).is_file() and (render_out / jname).is_file():
+                        _safe_remove(render_out / jname)
+                try:
+                    if not any(render_out.iterdir()):
+                        render_out.rmdir()
+                except OSError:
+                    pass
+        elif render_out == work_dir:
+            _safe_remove(work_dir / "final")
+
+    preserved_meta = sorted(
+        f.name for f in work_dir.iterdir() if f.is_file() and f.suffix.lower() in (".json", ".md", ".txt")
+    ) if work_dir.is_dir() else []
+
+    emit_json({
+        "status": "ok",
+        "command": "finalize",
+        "final_dir": str(final_dir),
+        "work_dir": str(work_dir),
+        "published_count": len(published),
+        "published_files": published,
+        "cleanup_performed": not args.no_cleanup,
+        "keep_text_layers": bool(args.keep_text_layers),
+        "cleaned_mb": round(cleaned_bytes / (1024.0 * 1024.0), 2),
+        "cleaned_count": len(cleaned_paths),
+        "preserved_metadata": preserved_meta,
+    })
 
 
 def main() -> None:
@@ -951,6 +1594,8 @@ def main() -> None:
     p3 = sub.add_parser("validate", help="Validate translations JSON before rendering")
     p3.add_argument("-w", "--work", required=True)
     p3.add_argument("-t", "--translations", required=True)
+    p3.add_argument("--glossary", default=None, help="Optional glossary JSON path for canonical_terms / pinned_lines checks")
+    p3.add_argument("--strict-glossary", action="store_true", help="Treat canonical term mismatches as errors instead of warnings")
 
     p4 = sub.add_parser("render", help="Render pages with BubbleFit-CJK v3.1 (supports incremental --pages)")
     p4.add_argument("-w", "--work", required=True)
@@ -970,6 +1615,14 @@ def main() -> None:
     p6.add_argument("--items", nargs="+", required=True, help="page:id pairs, e.g. 064:3,072:5")
     p6.add_argument("--out", required=True, help="Output PNG path")
 
+    p7 = sub.add_parser("finalize", help="Publish ONLY final images to <final_dir> (default 熟肉) and clean intermediate images")
+    p7.add_argument("-w", "--work", required=True, help="Working directory containing intermediate artifacts")
+    p7.add_argument("-o", "--output", default="", help="Render output directory (default: <work>/render_out or <work>)")
+    p7.add_argument("--final-dir", default="", help="Target final delivery folder (default: sibling 熟肉)")
+    p7.add_argument("--pages", nargs="*", default=None, help="Optional page stems to publish (for incremental rework)")
+    p7.add_argument("--keep-text-layers", action="store_true", help="Keep RGBA text_layers/ instead of cleaning them")
+    p7.add_argument("--no-cleanup", action="store_true", help="Publish final images without deleting intermediate images yet")
+
     args = parser.parse_args()
     dispatch = {
         "doctor": cmd_doctor,
@@ -980,6 +1633,7 @@ def main() -> None:
         "render": cmd_render,
         "qa": cmd_qa,
         "crop": cmd_crop,
+        "finalize": cmd_finalize,
     }
     dispatch[args.cmd](args)
 

@@ -29,7 +29,6 @@ VERTICAL_FORMS = {
     "《": "︽", "》": "︾", "「": "﹁", "」": "﹂",
     "『": "﹃", "』": "﹄", "〔": "︹", "〕": "︺",
     "［": "﹇", "］": "﹈", "｛": "︷", "｝": "︸",
-    "～": "︱",
 }
 ROTATE_90_PUNCT = set("（）【】《》「」『』〔〕［］｛｝～~")
 UPPER_RIGHT_PUNCT = set("，。、")
@@ -54,6 +53,7 @@ def normalize_chinese_text(text: str) -> str:
     v_norm = str.maketrans({
         "︐": "，", "︒": "。", "︑": "、", "︓": "：", "︔": "；",
         "︕": "！", "︖": "？", "︙": "…", "︱": "—", "│": "—", "┃": "—",
+        "〜": "～",
     })
     t = t.translate(v_norm)
     t = re.sub(r"[·・]{4,}", "……", t)
@@ -83,14 +83,17 @@ def normalize_chinese_text(text: str) -> str:
     return t
 
 
-def tokenize_vertical(text: str) -> Tuple[List[VToken], Dict[int, str]]:
+def tokenize_vertical(text: str, latin_mode: str = "auto") -> Tuple[List[VToken], Dict[int, str]]:
     """Tokenize Chinese manga text into vertical cells and record soft `|` / `\n` break hints.
 
     Returns (tokens, break_hints) where break_hints[i] in ('soft', 'hard') marks a
     preferred break AFTER token i.
+    When `latin_mode == 'upright'`, ASCII letters/digits stack upright one-per-cell
+    (for manga shouting English like 'MY WIFE' / 'VERY CUTE').
     """
     tokens: List[VToken] = []
     break_hints: Dict[int, str] = {}
+    upright_latin = str(latin_mode or "auto").lower() == "upright"
     i = 0
     n = len(text)
     while i < n:
@@ -106,6 +109,8 @@ def tokenize_vertical(text: str) -> Tuple[List[VToken], Dict[int, str]]:
             i += 1
             continue
         if ch in (" ", "\t"):
+            if upright_latin and tokens and tokens[-1].kind != "space":
+                tokens.append(VToken(" ", "space", 0.35))
             i += 1
             continue
         if i + 2 <= n and text[i : i + 2] in TCY_PAIRS:
@@ -121,6 +126,10 @@ def tokenize_vertical(text: str) -> Tuple[List[VToken], Dict[int, str]]:
             i += 1
             continue
         if ch.isascii() and ch.isalnum():
+            if upright_latin:
+                tokens.append(VToken(ch, "char", 1.0))
+                i += 1
+                continue
             j = i + 1
             while j < n and text[j].isascii() and text[j].isalnum():
                 j += 1
@@ -137,6 +146,8 @@ def tokenize_vertical(text: str) -> Tuple[List[VToken], Dict[int, str]]:
             continue
         tokens.append(VToken(ch, "char", 1.0))
         i += 1
+    while tokens and tokens[-1].kind == "space":
+        tokens.pop()
     return tokens, break_hints
 
 
@@ -156,6 +167,7 @@ def get_token_break_penalties(
             for p in range(s + 1, e):
                 mid_word_pos.add(p)
 
+    has_explicit_hints = bool(break_hints)
     penalties = []
     char_pos = 0
     for i in range(len(tokens) - 1):
@@ -180,15 +192,18 @@ def get_token_break_penalties(
 
         hint = break_hints.get(i)
         if hint == "hard":
-            penalties.append(-48.0)
+            penalties.append(-120.0)
         elif hint == "soft":
-            penalties.append(-24.0)
+            penalties.append(-85.0)
         elif tok_last in "。！？…—":
             penalties.append(0.0)
         elif tok_last in "，、；：":
             penalties.append(8.0)
         elif char_pos in mid_word_pos:
             penalties.append(360.0)
+        elif has_explicit_hints:
+            # Translator explicitly provided `|` / `\n` phrase breaks; discourage arbitrary breaks
+            penalties.append(110.0)
         else:
             penalties.append(18.0)
     return penalties
@@ -260,6 +275,116 @@ def detect_enclosed_container(
     return validate_mask((ff_mask2[1:-1, 1:-1] > 0).astype(np.uint8))
 
 
+def _carve_bright_bubble_obstacles(
+    crop: np.ndarray,
+    safe: np.ndarray,
+    clean_rgb: np.ndarray,
+    bx1: int,
+    by1: int,
+    bx2: int,
+    by2: int,
+    gt_bbox: List[int],
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Carve residual dark printed ink/artwork (e.g. retained '150万' or hearts) out of bright bubbles."""
+    bw, bh = bx2 - bx1, by2 - by1
+    min_dim = min(bw, bh)
+    gray_crop = cv2.cvtColor(clean_rgb[by1:by2, bx1:bx2], cv2.COLOR_RGB2GRAY)
+    crop_vals = gray_crop[crop > 0]
+    if crop_vals.size == 0 or float(np.median(crop_vals)) <= 205.0:
+        return crop, safe, False
+
+    dark_inner = ((crop > 0) & (safe > 0) & (gray_crop < 145)).astype(np.uint8)
+    if not np.any(dark_inner):
+        return crop, safe, False
+
+    n_obs, obs_lbl, obs_st, _ = cv2.connectedComponentsWithStats(dark_inner, connectivity=8)
+    min_obs_px = max(60, int(round(min_dim * 0.45)))
+    obs_mask = np.zeros_like(crop, dtype=np.uint8)
+    for oi in range(1, n_obs):
+        if int(obs_st[oi, cv2.CC_STAT_AREA]) >= min_obs_px:
+            obs_mask[obs_lbl == oi] = 1
+    if not np.any(obs_mask):
+        return crop, safe, False
+
+    obs_pad = max(5, min(18, int(round(min_dim * 0.035))))
+    obs_ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * obs_pad + 1, 2 * obs_pad + 1))
+    obs_dil = cv2.dilate(obs_mask, obs_ker)
+    safe_cand = ((safe > 0) & (obs_dil == 0)).astype(np.uint8)
+    nl_s, lbl_s, st_s, _ = cv2.connectedComponentsWithStats(safe_cand, connectivity=8)
+    if nl_s < 2:
+        return crop, safe, False
+
+    gx1 = max(0, min(bw, int(gt_bbox[0]) - bx1))
+    gy1 = max(0, min(bh, int(gt_bbox[1]) - by1))
+    gx2 = max(gx1 + 1, min(bw, int(gt_bbox[2]) - bx1))
+    gy2 = max(gy1 + 1, min(bh, int(gt_bbox[3]) - by1))
+    roi_s = lbl_s[gy1:gy2, gx1:gx2]
+    u_s, c_s = np.unique(roi_s, return_counts=True)
+    best_sid, best_ov = 0, 0
+    for uid_s, cnt_s in zip(u_s, c_s):
+        if uid_s != 0 and int(cnt_s) > best_ov:
+            best_ov = int(cnt_s)
+            best_sid = int(uid_s)
+
+    gt_local_area = max(1, (gx2 - gx1) * (gy2 - gy1))
+    if best_sid <= 0 or int(st_s[best_sid, cv2.CC_STAT_AREA]) < max(120, int(gt_local_area * 0.35)):
+        return crop, safe, False
+
+    new_safe = (lbl_s == best_sid).astype(np.uint8)
+    crop_open = ((crop > 0) & (obs_dil == 0)).astype(np.uint8)
+    _, lbl_c = cv2.connectedComponents(crop_open, connectivity=8)
+    u_c, c_c = np.unique(lbl_c[new_safe > 0], return_counts=True)
+    c_pairs = [(int(cnt), int(uid)) for uid, cnt in zip(u_c, c_c) if uid != 0]
+    new_crop = (lbl_c == max(c_pairs)[1]).astype(np.uint8) if c_pairs else crop_open
+    return new_crop, new_safe, True
+
+
+def _build_rotated_geometry(geom: Dict[str, Any], angle_deg: float) -> Dict[str, Any]:
+    """Un-rotate a tilted bubble/box safe mask by +angle_deg (CCW) so layout runs straight."""
+    safe_u8 = (geom["safe"] > 0).astype(np.uint8) * 255
+    pil_m = Image.fromarray(safe_u8, mode="L")
+    rot_m = pil_m.rotate(float(angle_deg), expand=True, resample=Image.Resampling.NEAREST)
+    rot_arr = (np.array(rot_m) > 127).astype(np.uint8)
+    rh, rw = rot_arr.shape[:2]
+
+    # Map original optical center (opt_cx, opt_cy) into the un-rotated canvas
+    bw, bh = geom["bw"], geom["bh"]
+    dx = geom["opt_cx"] - bw / 2.0
+    dy = geom["opt_cy"] - bh / 2.0
+    rad = math.radians(float(angle_deg))
+    # PIL.Image.rotate(+angle) rotates CCW in image coords: x' = x cos + y sin, y' = -x sin + y cos
+    rcx = rw / 2.0 + dx * math.cos(rad) + dy * math.sin(rad)
+    rcy = rh / 2.0 - dx * math.sin(rad) + dy * math.cos(rad)
+
+    sy, sx = np.nonzero(rot_arr)
+    if sx.size > 0:
+        sx1, sx2 = int(sx.min()), int(sx.max()) + 1
+        sy1, sy2 = int(sy.min()), int(sy.max()) + 1
+    else:
+        sx1, sy1, sx2, sy2 = 0, 0, rw, rh
+    rcx = float(np.clip(rcx, sx1 + (sx2 - sx1) * 0.2, sx2 - (sx2 - sx1) * 0.2))
+    rcy = float(np.clip(rcy, sy1 + (sy2 - sy1) * 0.2, sy2 - (sy2 - sy1) * 0.2))
+
+    out = dict(geom)
+    out.update({
+        "rot_bw": rw,
+        "rot_bh": rh,
+        "bw": rw,
+        "bh": rh,
+        "safe": rot_arr,
+        "safe_rect": (sx1, sy1, sx2, sy2),
+        "opt_cx": rcx,
+        "opt_cy": rcy,
+        "safe_area": float(np.sum(rot_arr)),
+        "angle": float(angle_deg),
+        "orig_bw": bw,
+        "orig_bh": bh,
+        "orig_opt_cx": geom["opt_cx"],
+        "orig_opt_cy": geom["opt_cy"],
+    })
+    return out
+
+
 def compute_bubble_geometry(
     full_bubble_mask: np.ndarray,
     gt_bbox: List[int],
@@ -268,10 +393,15 @@ def compute_bubble_geometry(
     custom_mask: Optional[np.ndarray] = None,
     clean_rgb: Optional[np.ndarray] = None,
     other_bboxes: Optional[List[List[int]]] = None,
+    use_bbox_only: bool = False,
 ) -> Dict[str, Any]:
     """Extract exact safe interior mask, optical center, and scanline profile."""
     recovered_container = False
-    if custom_mask is not None and np.any(custom_mask > 127):
+    carved_obstacle = False
+    if use_bbox_only:
+        bmask, (bx1, by1, bx2, by2) = extract_bubble_interior_mask(full_bubble_mask, gt_bbox, False)
+        enclosed = False
+    elif custom_mask is not None and np.any(custom_mask > 127):
         ys_m, xs_m = np.nonzero(custom_mask > 127)
         bx1, by1, bx2, by2 = int(xs_m.min()), int(ys_m.min()), int(xs_m.max()) + 1, int(ys_m.max()) + 1
         bmask = custom_mask
@@ -298,11 +428,11 @@ def compute_bubble_geometry(
 
     crop = (bmask[by1:by2, bx1:bx2] > 127).astype(np.uint8)
     if not enclosed:
-        max_px = min(6, max(2, int(round(bw * 0.07))))
-        max_py = min(6, max(2, int(round(bh * 0.07))))
+        max_px = 0 if use_bbox_only else min(6, max(2, int(round(bw * 0.07))))
+        max_py = 0 if use_bbox_only else min(6, max(2, int(round(bh * 0.07))))
         pad_l, pad_r, pad_t, pad_b = max_px, max_px, max_py, max_py
 
-        if other_bboxes:
+        if other_bboxes and not use_bbox_only:
             for ob in other_bboxes:
                 ox1, oy1, ox2, oy2 = ob
                 if min(by2, oy2) - max(by1, oy1) > -6:
@@ -316,7 +446,7 @@ def compute_bubble_geometry(
                     elif oy1 >= by2:
                         pad_b = min(pad_b, max(0, (oy1 - by2) // 2 - 2))
 
-        if clean_rgb is not None:
+        if clean_rgb is not None and not use_bbox_only:
             gray_full = cv2.cvtColor(clean_rgb, cv2.COLOR_RGB2GRAY)
             reg_med = float(np.median(gray_full[by1:by2, bx1:bx2])) if (by2 > by1 and bx2 > bx1) else 255.0
             if reg_med > 110:
@@ -366,6 +496,11 @@ def compute_bubble_geometry(
         if np.sum(safe) < 40:
             safe = crop
 
+        if clean_rgb is not None:
+            crop, safe, carved_obstacle = _carve_bright_bubble_obstacles(
+                crop, safe, clean_rgb, bx1, by1, bx2, by2, gt_bbox
+            )
+
         padded = np.pad(crop, 1, mode="constant", constant_values=0)
         dist_map = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1].astype(np.float64)
         weights = np.maximum(dist_map, 0.0) ** 2
@@ -376,6 +511,10 @@ def compute_bubble_geometry(
             opt_cx = float(np.sum(xs * weights) / w_sum)
         else:
             opt_cy, opt_cx = bh / 2.0, bw / 2.0
+
+        if carved_obstacle:
+            gt_cy_loc = 0.5 * (gt_bbox[1] + gt_bbox[3]) - by1
+            opt_cy = 0.5 * opt_cy + 0.5 * gt_cy_loc
 
         sy, sx = np.nonzero(safe)
         if sx.size > 0:
@@ -395,11 +534,13 @@ def compute_bubble_geometry(
         "gt_bbox": gt_bbox,
         "enclosed": enclosed,
         "recovered_container": recovered_container,
+        "carved_obstacle": carved_obstacle,
         "safe": safe,
         "safe_rect": (sx1, sy1, sx2, sy2),
         "opt_cx": opt_cx,
         "opt_cy": opt_cy,
         "safe_area": float(np.sum(safe)),
+        "angle": 0.0,
     }
 
 
@@ -831,16 +972,108 @@ class BubbleFitCJKRenderer:
         self.fonts = fonts
         self.render_scale = render_scale
         self._font_cache: Dict[Tuple[str, int], ImageFont.FreeTypeFont] = {}
+        self._glyph_ok_cache: Dict[Tuple[str, str], bool] = {}
 
     def get_font(self, style: str, size: int) -> ImageFont.FreeTypeFont:
-        path = self.fonts.get(style, self.fonts["dialogue"])
+        path = self.fonts.get(style) or self.fonts["dialogue"]
         key = (path, int(size))
         if key not in self._font_cache:
             self._font_cache[key] = ImageFont.truetype(path, int(size))
         return self._font_cache[key]
 
     def get_font_path(self, style: str) -> str:
-        return self.fonts.get(style, self.fonts["dialogue"])
+        return self.fonts.get(style) or self.fonts["dialogue"]
+
+    def _font_has_glyph(self, font_path: str, ch: str) -> bool:
+        if not ch or ch.isspace():
+            return True
+        key = (font_path, ch)
+        if key not in self._glyph_ok_cache:
+            try:
+                f = self._font_cache.get((font_path, 36))
+                if f is None:
+                    f = ImageFont.truetype(font_path, 36)
+                    self._font_cache[(font_path, 36)] = f
+                m_ch = f.getmask(ch)
+                bb = m_ch.getbbox()
+                if bb is None:
+                    self._glyph_ok_cache[key] = False
+                else:
+                    m_tofu = f.getmask("\uffff")
+                    self._glyph_ok_cache[key] = bytes(m_ch) != bytes(m_tofu)
+            except Exception:
+                self._glyph_ok_cache[key] = True
+        return self._glyph_ok_cache[key]
+
+    def _is_degenerate_tilde(self, font_path: str, ch: str) -> bool:
+        """Detect fonts whose U+FF5E/tilde renders as a flat overline (e.g. SIMYOU.TTF)."""
+        if ch not in ("～", "~"):
+            return False
+        key = (font_path, f"__tilde_ok__{ch}")
+        if key not in self._glyph_ok_cache:
+            try:
+                f = self._font_cache.get((font_path, 48))
+                if f is None:
+                    f = ImageFont.truetype(font_path, 48)
+                    self._font_cache[(font_path, 48)] = f
+                m = f.getmask(ch)
+                w, h = m.size
+                if w <= 0 or h <= 0:
+                    self._glyph_ok_cache[key] = False
+                else:
+                    arr = np.frombuffer(bytes(m), dtype=np.uint8).reshape((h, w))
+                    ys, _ = np.nonzero(arr > 40)
+                    ink_h = int(ys.max() - ys.min() + 1) if ys.size else 0
+                    self._glyph_ok_cache[key] = ink_h >= 8
+            except Exception:
+                self._glyph_ok_cache[key] = True
+        return not self._glyph_ok_cache[key]
+
+    def get_glyph_font(self, style: str, size: int, text: str) -> ImageFont.FreeTypeFont:
+        primary_path = self.get_font_path(style)
+        if all(
+            self._font_has_glyph(primary_path, ch) and not self._is_degenerate_tilde(primary_path, ch)
+            for ch in text
+        ):
+            return self.get_font(style, size)
+        fb_path = self.fonts.get("dialogue", primary_path)
+        if fb_path != primary_path and all(
+            self._font_has_glyph(fb_path, ch) and not self._is_degenerate_tilde(fb_path, ch)
+            for ch in text
+        ):
+            return self.get_font("dialogue", size)
+        return self.get_font(style, size)
+
+    def _draw_horizontal_line_with_fallback(
+        self,
+        draw: ImageDraw.ImageDraw,
+        xy: Tuple[float, float],
+        text: str,
+        style: str,
+        size: int,
+        fg: Tuple[int, int, int],
+        stroke_color: Optional[Tuple[int, int, int]],
+        stroke_px: int,
+    ) -> None:
+        primary_path = self.get_font_path(style)
+        if all(
+            self._font_has_glyph(primary_path, ch) and not self._is_degenerate_tilde(primary_path, ch)
+            for ch in text
+        ):
+            self._draw_text_with_concentric_stroke(
+                draw, xy, text, self.get_font(style, size), fg, stroke_color, stroke_px, anchor="mm"
+            )
+            return
+        # Mixed-glyph fallback (e.g. SIMYOU.TTF missing ♡/♥/♪): lay out runs/chars cleanly
+        char_fonts = [self.get_glyph_font(style, size, ch) for ch in text]
+        advs = [max(1.0, float(cf.getlength(ch))) for cf, ch in zip(char_fonts, text)]
+        total_w = sum(advs)
+        cur_x = xy[0] - total_w / 2.0
+        for ch, cf, adv in zip(text, char_fonts, advs):
+            self._draw_text_with_concentric_stroke(
+                draw, (cur_x + adv / 2.0, xy[1]), ch, cf, fg, stroke_color, stroke_px, anchor="mm"
+            )
+            cur_x += adv
 
     def _draw_text_with_concentric_stroke(
         self,
@@ -877,29 +1110,45 @@ class BubbleFitCJKRenderer:
         direction: str,
         size_min: int,
     ) -> Dict[str, Any]:
-        """Step down font size gently (<=12%, >=size_min) only if doing so snaps
-        staggered multi-column vertical tops into clean alignment or relieves
-        severe corner-notch off-centering while preserving alignment."""
+        """Step down font size gently (>=size_min) only if doing so resolves an orphan/
+        mid-word break disaster (dp_cost >= 240), snaps staggered column tops into clean
+        alignment, or relieves severe corner-notch off-centering."""
         if direction != "v" or len(plan.get("cols", [])) < 2:
             return plan
+        cur_dp = float(plan.get("dp_cost", 0.0))
         cur_spread = float(plan.get("align_spread", 0.0))
         cur_drift = float(plan.get("ink_drift_norm", 0.0))
+        has_explicit_hint = any(p <= -60.0 for p in penalties)
+        missed_hint = has_explicit_hint and cur_dp > 20.0
+        needs_clean_break = cur_dp >= 240.0 or missed_hint
         needs_align = cur_spread > plan["cell"] * 0.08
-        needs_recenter = (not needs_align) and cur_drift > 0.11
-        if not needs_align and not needs_recenter:
+        needs_recenter = (not needs_align) and (not needs_clean_break) and cur_drift > 0.11
+        if not needs_clean_break and not needs_align and not needs_recenter:
             return plan
 
         fs = int(plan["font_size"])
-        min_snap = max(size_min, int(round(fs * (0.88 if needs_align else 0.90))))
+        ratio = 0.80 if cur_dp >= 240.0 else (0.84 if missed_hint else (0.88 if needs_align else 0.90))
+        min_snap = max(size_min, int(round(fs * ratio)))
         best_partial = None
+        dp_improve_req = 200.0 if cur_dp >= 240.0 else 120.0
         for sz in range(fs - 1, min_snap - 1, -1):
             cand = plan_vertical_layout(tokens, penalties, geom, sz)
             if cand is None:
                 continue
+            cand_dp = float(cand.get("dp_cost", 0.0))
             cand_spread = float(cand.get("align_spread", 0.0))
             cand_drift = float(cand.get("ink_drift_norm", 0.0))
-            if needs_align:
-                if cand_spread <= 1e-3 and cand.get("dp_cost", 0.0) <= plan.get("dp_cost", 0.0) + 150.0:
+            if needs_clean_break:
+                cand_is_clean = cand_dp < 240.0 and (not has_explicit_hint or cand_dp <= 20.0)
+                if cand_is_clean and cand_dp <= cur_dp - dp_improve_req and cand_spread <= max(cur_spread, plan["cell"] * 0.14):
+                    if cand_drift > 0.11:
+                        return self._snap_vertical_alignment(tokens, penalties, geom, cand, direction, size_min)
+                    return cand
+                if cand_dp <= cur_dp - 90.0 and cand["cost"] < plan["cost"]:
+                    if best_partial is None or cand_dp < float(best_partial.get("dp_cost", 1e9)) - 40.0:
+                        best_partial = cand
+            elif needs_align:
+                if cand_spread <= 1e-3 and cand_dp <= cur_dp + 150.0:
                     return cand
                 if best_partial is None and cand_spread <= cur_spread * 0.5 and cand["cost"] < plan["cost"]:
                     best_partial = cand
@@ -907,7 +1156,7 @@ class BubbleFitCJKRenderer:
                 if (
                     cand_spread <= max(cur_spread, 1e-3)
                     and cand_drift <= min(0.10, cur_drift * 0.65)
-                    and cand.get("dp_cost", 0.0) <= plan.get("dp_cost", 0.0) + 60.0
+                    and cand_dp <= cur_dp + 60.0
                 ):
                     return cand
         return best_partial if best_partial is not None else plan
@@ -979,6 +1228,280 @@ class BubbleFitCJKRenderer:
                     return p
         return best_fit
 
+    def _unify_layout_groups(
+        self,
+        prepared: List[Dict[str, Any]],
+        clean_rgb: np.ndarray,
+        full_bubble_mask: np.ndarray,
+        base_body: int,
+        min_body: int,
+    ) -> None:
+        """Unify font size, spacing, and top baseline for multi-region unboxed paragraphs.
+
+        Handles both explicit `layout_group` tags and automatically clustered unboxed
+        monologue/narration blocks (e.g. evenly spaced vertical narration strips on white
+        or dark backgrounds).
+        """
+        H, W = clean_rgb.shape[:2]
+        gray_full = cv2.cvtColor(clean_rgb, cv2.COLOR_RGB2GRAY)
+
+        explicit_groups: Dict[str, List[int]] = {}
+        auto_candidates: List[int] = []
+
+        for idx, item in enumerate(prepared):
+            if item["plan"] is None:
+                continue
+            reg = item["reg"]
+            lg = reg.get("layout_group")
+            if isinstance(lg, str) and lg.strip().lower() in ("none", "off", "false"):
+                continue
+            if lg is not None and str(lg).strip():
+                explicit_groups.setdefault(str(lg).strip(), []).append(idx)
+                continue
+            # Auto-group unboxed, non-rotated vertical narration/dark_panel regions without manual scale
+            if (
+                not item["geom"].get("enclosed", False)
+                and item["direction"] == "v"
+                and item["style"] in ("narration", "dark_panel")
+                and not item["has_manual_scale"]
+                and reg.get("font_size") is None
+                and abs(float(reg.get("angle", 0.0) or 0.0)) < 0.5
+            ):
+                auto_candidates.append(idx)
+
+        # Connected-component clustering for auto-candidates
+        groups: List[Tuple[str, List[int]]] = [
+            (gname, idxs) for gname, idxs in explicit_groups.items() if len(idxs) >= 2
+        ]
+        if len(auto_candidates) >= 2:
+            parent = {i: i for i in auto_candidates}
+
+            def find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            def union(a: int, b: int) -> None:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+            meta_cache: Dict[int, Tuple[List[int], float, float, Optional[int]]] = {}
+            for i in auto_candidates:
+                bb = prepared[i]["bbox"]
+                x1, y1, x2, y2 = [max(0, int(v)) for v in bb]
+                x2, y2 = min(W, x2), min(H, y2)
+                med = float(np.median(gray_full[y1:y2, x1:x2])) if (x2 > x1 and y2 > y1) else 255.0
+                fs_est = float(prepared[i]["orig_font_px"] or prepared[i]["plan"]["font_size"] or base_body)
+                pid = prepared[i]["reg"].get("panel_id")
+                meta_cache[i] = (bb, med, fs_est, pid)
+
+            for a_pos in range(len(auto_candidates)):
+                ia = auto_candidates[a_pos]
+                bba, meda, fsa, pida = meta_cache[ia]
+                for b_pos in range(a_pos + 1, len(auto_candidates)):
+                    ib = auto_candidates[b_pos]
+                    bbb, medb, fsb, pidb = meta_cache[ib]
+                    if (meda < 140.0) != (medb < 140.0):
+                        continue
+                    avg_fs = 0.5 * (fsa + fsb)
+                    # Top-aligned unboxed vertical monologue strips
+                    if abs(bba[1] - bbb[1]) > max(18.0, avg_fs * 0.78):
+                        continue
+                    # Horizontal separation between boxes
+                    if bba[2] <= bbb[0]:
+                        gx = bbb[0] - bba[2]
+                        mid_x1, mid_x2 = bba[2], bbb[0]
+                    elif bbb[2] <= bba[0]:
+                        gx = bba[0] - bbb[2]
+                        mid_x1, mid_x2 = bbb[2], bba[0]
+                    else:
+                        gx = 0
+                        mid_x1, mid_x2 = 0, 0
+                    if gx > max(135.0, avg_fs * 4.2):
+                        continue
+                    # Do not group across a real panel frame line or dark-panel white gutter
+                    if mid_x2 - mid_x1 >= 4:
+                        my1 = max(0, min(bba[1], bbb[1]))
+                        my2 = min(H, max(bba[3], bbb[3]))
+                        if my2 > my1 + 10:
+                            band = gray_full[my1:my2, mid_x1:mid_x2]
+                            if meda >= 140.0 and float(np.max(np.mean(band < 65, axis=0))) > 0.75:
+                                continue
+                            if meda < 140.0 and float(np.max(np.mean(band > 215, axis=0))) > 0.75:
+                                continue
+                    union(ia, ib)
+
+            clusters: Dict[int, List[int]] = {}
+            for i in auto_candidates:
+                clusters.setdefault(find(i), []).append(i)
+            for c_idx, idxs in enumerate(clusters.values(), 1):
+                if len(idxs) >= 2:
+                    groups.append((f"auto_v_{c_idx}", idxs))
+
+        all_bboxes = [it["bbox"] for it in prepared]
+        for gname, idxs in groups:
+            members = [prepared[i] for i in idxs]
+            dirs = {m["direction"] for m in members}
+            if len(dirs) != 1:
+                continue
+            gdir = next(iter(dirs))
+            if gdir != "v":
+                # Horizontal group: simply unify font size across members
+                valid_fs = [m["plan"]["font_size"] for m in members if m["plan"]]
+                if not valid_fs:
+                    continue
+                target_fs = min(valid_fs)
+                for m in members:
+                    p_new = self._find_best_font_size(
+                        m["norm_text"], m["tokens"], m["penalties"],
+                        m["layout_geom"], m["direction"], m["style"], H,
+                        max(10, target_fs), max(10, target_fs), align_snap=False,
+                    )
+                    if p_new is not None:
+                        m["plan"] = p_new
+                        m["layout_group"] = gname
+                continue
+
+            member_set = set(idxs)
+            non_group_bbs = [b for j, b in enumerate(all_bboxes) if j not in member_set]
+            ys1 = [m["bbox"][1] for m in members]
+            ys2 = [m["bbox"][3] for m in members]
+            plan_fs = [m["plan"]["font_size"] for m in members if m["plan"]]
+            if not plan_fs:
+                continue
+            med_fs = float(np.median(plan_fs))
+            orig_sizes = [m["orig_font_px"] for m in members if m.get("orig_font_px")]
+            ref_fs = float(np.median(orig_sizes)) if orig_sizes else med_fs
+
+            g_align_pref = next(
+                (str(m["reg"].get("group_align")).lower() for m in members if m["reg"].get("group_align")),
+                "auto",
+            )
+            align_tops = (g_align_pref == "top") or (
+                g_align_pref == "auto" and (max(ys1) - min(ys1)) <= max(24.0, ref_fs * 1.15)
+            )
+            group_y1 = int(round(float(np.median(ys1))))
+            group_y2 = int(max(ys2))
+
+            # Build harmonized vertical geometries for unboxed members so short boxes can match group height
+            member_geoms: List[Dict[str, Any]] = []
+            for m in members:
+                if m["geom"].get("enclosed", False) or abs(float(m["reg"].get("angle", 0.0) or 0.0)) >= 0.5:
+                    member_geoms.append(m["layout_geom"])
+                    continue
+                bx1, by1, bx2, by2 = [int(v) for v in m["bbox"]]
+                ny1 = group_y1 if align_tops else by1
+                ny2 = max(by2, group_y2) if align_tops else by2
+                # Clamp downward expansion against non-group regions & panel frame borders
+                if ny2 > by2:
+                    for ob in non_group_bbs:
+                        ox1, oy1, ox2, oy2 = ob
+                        if min(bx2, ox2) - max(bx1, ox1) > -6 and oy1 >= by2:
+                            ny2 = min(ny2, max(by2, oy1 - 6))
+                    reg_med = float(np.median(gray_full[max(0, by1):min(H, by2), max(0, bx1):min(W, bx2)])) if (by2 > by1 and bx2 > bx1) else 255.0
+                    if reg_med > 130.0:
+                        for y_scan in range(by2, min(H, ny2)):
+                            if float(np.mean(gray_full[y_scan, max(0, bx1):min(W, bx2)] < 65)) > 0.50:
+                                ny2 = max(by2, y_scan - 4)
+                                break
+                    else:
+                        # On dark background, stop before a bright white gutter/panel border
+                        for y_scan in range(by2, min(H, ny2)):
+                            if float(np.mean(gray_full[y_scan, max(0, bx1):min(W, bx2)] > 220)) > 0.55:
+                                ny2 = max(by2, y_scan - 4)
+                                break
+                # Allow gentle horizontal breathing only up to midpoint between adjacent group members
+                hx1, hx2 = bx1, bx2
+                max_pad_x = max(2, int(round(ref_fs * 0.25)))
+                pad_l, pad_r = max_pad_x, max_pad_x
+                for j, ob in enumerate(all_bboxes):
+                    if ob is m["bbox"]:
+                        continue
+                    ox1, oy1, ox2, oy2 = ob
+                    if min(ny2, oy2) - max(ny1, oy1) > -6:
+                        if ox2 <= bx1:
+                            pad_l = min(pad_l, max(0, (bx1 - ox2) // 2 - 2))
+                        elif ox1 >= bx2:
+                            pad_r = min(pad_r, max(0, (ox1 - bx2) // 2 - 2))
+                sym_x = min(pad_l, pad_r)
+                hx1 = max(0, hx1 - sym_x)
+                hx2 = min(W, hx2 + sym_x)
+                ny1 = max(0, ny1)
+                ny2 = min(H, max(ny1 + 10, ny2))
+                gbw, gbh = max(1, hx2 - hx1), max(1, ny2 - ny1)
+                safe_box = np.ones((gbh, gbw), dtype=np.uint8)
+                g_new = dict(m["geom"])
+                g_new.update({
+                    "bx1": hx1,
+                    "by1": ny1,
+                    "bw": gbw,
+                    "bh": gbh,
+                    "safe": safe_box,
+                    "safe_rect": (0, 0, gbw, gbh),
+                    "opt_cx": 0.5 * (bx1 + bx2) - hx1,
+                    "opt_cy": 0.5 * gbh,
+                    "safe_area": float(gbw * gbh),
+                })
+                member_geoms.append(g_new)
+
+            # Find largest single font_size that cleanly fits EVERY member in the group
+            cand_hi = max(min_body, min(int(round(max(base_body * 1.28, ref_fs * 1.10))), max(plan_fs) + 2))
+            cand_lo = max(10, min(min_body, min(plan_fs)))
+            chosen_fs = None
+            chosen_plans: Optional[List[Dict[str, Any]]] = None
+            for sz in range(cand_hi, cand_lo - 1, -1):
+                ok_plans = []
+                ok = True
+                for m, g_m in zip(members, member_geoms):
+                    p_try = plan_vertical_layout(m["tokens"], m["penalties"], g_m, sz)
+                    if p_try is None:
+                        ok = False
+                        break
+                    ok_plans.append(p_try)
+                if ok:
+                    chosen_fs = sz
+                    chosen_plans = ok_plans
+                    break
+
+            if chosen_plans is None:
+                # Fallback with tighter spacing if needed
+                for sz in range(cand_hi, 9, -1):
+                    ok_plans = []
+                    ok = True
+                    for m, g_m in zip(members, member_geoms):
+                        p_try = plan_vertical_layout(
+                            m["tokens"], m["penalties"], g_m, sz, col_gap_ratio=0.18, char_gap_ratio=0.03
+                        )
+                        if p_try is None:
+                            ok = False
+                            break
+                        ok_plans.append(p_try)
+                    if ok:
+                        chosen_fs = sz
+                        chosen_plans = ok_plans
+                        break
+
+            if chosen_plans is not None and chosen_fs is not None:
+                for m, g_m, p_m in zip(members, member_geoms, chosen_plans):
+                    if align_tops and not m["geom"].get("enclosed", False):
+                        # Lock exact top edge of every column to shared group_y1 (y0 = 0.0 inside g_m)
+                        p_m["col_ys"] = [0.0] * len(p_m["cols"])
+                        p_m["align_spread"] = 0.0
+                        p_m["align_l1"] = 0.0
+                        m["geom"] = g_m
+                        m["layout_geom"] = g_m
+                        m["group_layout_bbox"] = [
+                            int(g_m["bx1"]),
+                            int(g_m["by1"]),
+                            int(g_m["bx1"] + g_m["bw"]),
+                            int(g_m["by1"] + g_m["bh"]),
+                        ]
+                        m["group_aligned_top"] = True
+                    m["plan"] = p_m
+                    m["layout_group"] = gname
+
     def render_page(
         self,
         clean_rgb: np.ndarray,
@@ -989,7 +1512,8 @@ class BubbleFitCJKRenderer:
         base_body = max(14, int(round(H * 0.0215)))
         min_body = max(11, int(round(H * 0.0145)))
         max_dlg = max(base_body + 6, int(round(H * 0.032)))
-        max_shout = max(base_body + 12, int(round(H * 0.044)))
+        max_shout = max(base_body + 16, int(round(H * 0.068)))
+        max_giant = max(max_shout, int(round(H * 0.145)))
 
         prepared = []
         dlg_raw_sizes = []
@@ -1000,7 +1524,7 @@ class BubbleFitCJKRenderer:
         )
         comp_to_regs: Dict[int, List[int]] = {}
         for r_idx, reg in enumerate(regions):
-            if not reg.get("has_bubble", True):
+            if not reg.get("has_bubble", True) or reg.get("use_bbox_only", False):
                 continue
             bbox = reg.get("bbox_override") or reg["bbox"]
             rx1, ry1, rx2, ry2 = [max(0, int(v)) for v in bbox]
@@ -1041,17 +1565,32 @@ class BubbleFitCJKRenderer:
                         m = (l2 == best_sub).astype(np.uint8) * 255
                     split_masks[ri] = m
 
-        # PASS 1: Independent contour-optimal sizing per region
+        # PASS 1: Independent contour-optimal sizing per region (original-size & rotation aware)
         all_bboxes = [r.get("bbox_override") or r["bbox"] for r in regions]
         for r_idx, reg in enumerate(regions):
             norm_text = normalize_chinese_text(reg["translation"])
             direction = reg.get("direction", "v")
             style = reg.get("style", "dialogue")
             has_bubble = bool(reg.get("has_bubble", True))
+            use_bbox_only = bool(reg.get("use_bbox_only", False)) or (
+                reg.get("bbox_override") is not None and not has_bubble
+            )
             bbox = reg.get("bbox_override") or reg["bbox"]
+            angle = float(reg.get("angle", 0.0) or 0.0)
+            latin_mode = str(reg.get("latin_mode", "auto") or "auto").lower()
             font_scale = float(reg.get("font_scale", 1.0))
-            font_scale = max(0.65, min(1.45, font_scale))
+            font_scale = max(0.45, min(2.60, font_scale))
             has_manual_scale = abs(font_scale - 1.0) > 1e-3
+            explicit_fs = reg.get("font_size")
+            explicit_fs_int = max(10, int(round(float(explicit_fs)))) if explicit_fs is not None else None
+            orig_font_px = reg.get("orig_font_px")
+            if orig_font_px is not None:
+                try:
+                    orig_font_px = float(orig_font_px)
+                    if orig_font_px <= 0:
+                        orig_font_px = None
+                except Exception:
+                    orig_font_px = None
 
             other_bbs = [b for j, b in enumerate(all_bboxes) if j != r_idx]
             geom = compute_bubble_geometry(
@@ -1062,96 +1601,147 @@ class BubbleFitCJKRenderer:
                 custom_mask=split_masks.get(r_idx),
                 clean_rgb=clean_rgb,
                 other_bboxes=other_bbs,
+                use_bbox_only=use_bbox_only,
             )
+            layout_geom = _build_rotated_geometry(geom, angle) if abs(angle) >= 0.5 else geom
 
-            tokens, break_hints = tokenize_vertical(norm_text) if direction == "v" else ([], {})
+            tokens, break_hints = tokenize_vertical(norm_text, latin_mode=latin_mode) if direction == "v" else ([], {})
             penalties = get_token_break_penalties(tokens, break_hints) if direction == "v" else []
 
             n_vis = max(1, len(norm_text.replace("\n", "").replace("|", "")))
+            is_large_orig = (orig_font_px is not None) and (orig_font_px >= base_body * 1.90)
+
             if style in ("shout", "title"):
                 hi_cap = max_shout
             elif style == "narration":
                 hi_cap = int(round(base_body * 1.15))
+            elif style == "cute":
+                hi_cap = max_shout if is_large_orig else max_dlg
             else:
                 hi_cap = int(round(base_body * 1.18)) if n_vis <= 4 else max_dlg
 
+            # Lift upper bound for genuinely large/dramatic original lettering (quads include ~10-15% pad/furigana)
+            if is_large_orig and orig_font_px is not None:
+                hi_cap = max(hi_cap, min(max_giant, int(round(orig_font_px * 0.94))))
+            elif (
+                orig_font_px is not None
+                and style == "dialogue"
+                and orig_font_px <= base_body * 1.55
+                and n_vis <= 5
+            ):
+                # Keep short normal bubbles (e.g. 2-3 chars) from ballooning above sibling bubbles
+                hi_cap = min(hi_cap, max(base_body, int(round(orig_font_px * 1.05))))
+
             region_min = min_body
-            if not geom.get("enclosed", has_bubble):
-                minor_ax = min(geom["bw"], geom["bh"])
-                if style == "dark_panel" and n_vis <= 6 and minor_ax >= base_body * 2.2:
-                    hi_cap = min(max_shout, max(base_body, int(round(minor_ax * 0.72))))
+            if not layout_geom.get("enclosed", has_bubble):
+                minor_ax = min(layout_geom["bw"], layout_geom["bh"])
+                if style in ("dark_panel", "shout", "title") and n_vis <= 8 and minor_ax >= base_body * 2.0:
+                    hi_cap = min(max_giant, max(hi_cap, int(round(minor_ax * 0.80))))
+                elif is_large_orig and orig_font_px is not None:
+                    hi_cap = min(max_giant, max(base_body, int(round(min(minor_ax * 0.92, orig_font_px * 1.12)))))
                 elif n_vis <= 4:
                     hi_cap = min(hi_cap, max(11, int(round(minor_ax * 0.90))))
                 else:
                     hi_cap = min(hi_cap, max(12, int(round(minor_ax * 0.85))))
                 region_min = max(10, min(min_body, hi_cap))
 
-            plan = self._find_best_font_size(
-                norm_text, tokens, penalties, geom, direction, style, H, region_min, max(region_min, hi_cap),
-                align_snap=False,
-            )
-            if plan is not None and not has_manual_scale and style == "dialogue" and plan["font_size"] > base_body:
-                target_sz = max(base_body, int(round(plan["font_size"] * 0.90)))
-                p2 = self._find_best_font_size(
-                    norm_text, tokens, penalties, geom, direction, style, H, min_body, target_sz,
-                    align_snap=True,
-                )
-                if p2 is not None:
-                    plan = p2
-            elif plan is not None and not has_manual_scale:
-                plan = self._snap_vertical_alignment(tokens, penalties, geom, plan, direction, region_min)
-
-            # Honor explicit Agent font_scale rework override
-            if plan is not None and has_manual_scale:
-                target_sz = max(10, int(round(plan["font_size"] * font_scale)))
-                p_ovr = self._find_best_font_size(
-                    norm_text, tokens, penalties, geom, direction, style, H, max(10, min(target_sz, region_min)), max(target_sz, 10),
+            if explicit_fs_int is not None:
+                plan = self._find_best_font_size(
+                    norm_text, tokens, penalties, layout_geom, direction, style, H,
+                    max(10, min(explicit_fs_int, region_min)), explicit_fs_int,
                     align_snap=False,
                 )
-                if p_ovr is not None:
-                    plan = p_ovr
+            else:
+                plan = self._find_best_font_size(
+                    norm_text, tokens, penalties, layout_geom, direction, style, H,
+                    region_min, max(region_min, hi_cap),
+                    align_snap=False,
+                )
+                if plan is not None and not has_manual_scale and style == "dialogue" and plan["font_size"] > base_body:
+                    shrink = 0.94 if is_large_orig else 0.90
+                    target_sz = max(base_body, int(round(plan["font_size"] * shrink)))
+                    p2 = self._find_best_font_size(
+                        norm_text, tokens, penalties, layout_geom, direction, style, H,
+                        min_body, target_sz, align_snap=True,
+                    )
+                    if p2 is not None:
+                        plan = p2
+                elif plan is not None and not has_manual_scale:
+                    plan = self._snap_vertical_alignment(tokens, penalties, layout_geom, plan, direction, region_min)
 
-            if plan is not None and style == "dialogue" and not has_manual_scale:
+                # Honor explicit Agent font_scale rework override (expanded 0.45..2.60 headroom)
+                if plan is not None and has_manual_scale:
+                    target_sz = max(10, min(max_giant, int(round(plan["font_size"] * font_scale))))
+                    p_ovr = self._find_best_font_size(
+                        norm_text, tokens, penalties, layout_geom, direction, style, H,
+                        max(10, min(target_sz, region_min)), max(target_sz, 10),
+                        align_snap=False,
+                    )
+                    if p_ovr is not None:
+                        plan = p_ovr
+
+            if (
+                plan is not None
+                and style == "dialogue"
+                and not has_manual_scale
+                and explicit_fs_int is None
+                and not is_large_orig
+            ):
                 dlg_raw_sizes.append(plan["font_size"])
 
             prepared.append({
                 "reg": reg,
+                "bbox": bbox,
                 "norm_text": norm_text,
                 "direction": direction,
                 "style": style,
                 "has_bubble": has_bubble,
-                "has_manual_scale": has_manual_scale,
+                "has_manual_scale": has_manual_scale or (explicit_fs_int is not None),
+                "is_large_orig": is_large_orig,
+                "orig_font_px": orig_font_px,
+                "angle": angle,
                 "geom": geom,
+                "layout_geom": layout_geom,
                 "tokens": tokens,
                 "penalties": penalties,
                 "plan": plan,
+                "layout_group": None,
             })
 
-        # PASS 2: Page-Level Font Size Harmonization (skips bubbles with manual font_scale override)
+        # PASS 1.5: Unboxed Paragraph Group Unification (shared font_size, spacing & top alignment)
+        self._unify_layout_groups(prepared, clean_rgb, full_bubble_mask, base_body, min_body)
+
+        # PASS 2: Page-Level Font Size Harmonization (normal dialogue only; preserves giant emphasis & groups)
         if len(dlg_raw_sizes) >= 2:
             med_sz = float(np.median(dlg_raw_sizes))
-            target_hi = int(round(med_sz * 1.14))
-            target_lo = max(min_body, int(round(med_sz * 0.85)))
+            target_hi = int(round(med_sz * 1.08))
+            target_lo = max(min_body, int(round(med_sz * 0.90)))
             for item in prepared:
-                if item["style"] != "dialogue" or item["plan"] is None or item["has_manual_scale"]:
+                if (
+                    item["style"] != "dialogue"
+                    or item["plan"] is None
+                    or item["has_manual_scale"]
+                    or item["is_large_orig"]
+                    or item.get("layout_group") is not None
+                ):
                     continue
                 cur_sz = item["plan"]["font_size"]
                 if cur_sz > target_hi:
                     p_new = self._find_best_font_size(
                         item["norm_text"], item["tokens"], item["penalties"],
-                        item["geom"], item["direction"], item["style"], H, min_body, target_hi
+                        item["layout_geom"], item["direction"], item["style"], H, min_body, target_hi
                     )
                     if p_new is not None:
                         item["plan"] = p_new
                 elif cur_sz < target_lo:
                     p_new = self._find_best_font_size(
                         item["norm_text"], item["tokens"], item["penalties"],
-                        item["geom"], item["direction"], item["style"], H, cur_sz, target_lo
+                        item["layout_geom"], item["direction"], item["style"], H, cur_sz, target_lo
                     )
                     if p_new is not None and p_new["font_size"] > cur_sz:
                         item["plan"] = p_new
 
-        # PASS 3: 3x Supersampled Anti-Aliased Rendering
+        # PASS 3: 3x Supersampled Anti-Aliased Rendering (with rotation & glyph fallback)
         base_img = Image.fromarray(clean_rgb).convert("RGBA")
         text_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         page_meta: Dict[str, Any] = {}
@@ -1161,7 +1751,9 @@ class BubbleFitCJKRenderer:
             reg = item["reg"]
             plan = item["plan"]
             geom = item["geom"]
+            layout_geom = item["layout_geom"]
             style = item["style"]
+            angle = item["angle"]
             if plan is None:
                 continue
 
@@ -1180,32 +1772,38 @@ class BubbleFitCJKRenderer:
             dx_nudge = int(round(float(off_xy[0]))) if len(off_xy) >= 2 else 0
             dy_nudge = int(round(float(off_xy[1]))) if len(off_xy) >= 2 else 0
 
-            bx1, by1, bw, bh = geom["bx1"] + dx_nudge, geom["by1"] + dy_nudge, geom["bw"], geom["bh"]
-            pad_c = max(12, int(fs * 0.8))
-            cx1 = max(0, bx1 - pad_c)
-            cy1 = max(0, by1 - pad_c)
-            cx2 = min(W, bx1 + bw + pad_c)
-            cy2 = min(H, by1 + bh + pad_c)
-            cw, ch = max(1, cx2 - cx1), max(1, cy2 - cy1)
+            is_rotated = abs(angle) >= 0.5
+            pad_c = max(14, int(fs * 0.9))
+            if is_rotated:
+                rw_l, rh_l = layout_geom["bw"], layout_geom["bh"]
+                cw, ch = rw_l + 2 * pad_c, rh_l + 2 * pad_c
+                ox = pad_c * S
+                oy = pad_c * S
+                cx1 = cy1 = 0  # computed after rotating back
+            else:
+                bx1, by1, bw, bh = geom["bx1"] + dx_nudge, geom["by1"] + dy_nudge, geom["bw"], geom["bh"]
+                cx1 = max(0, bx1 - pad_c)
+                cy1 = max(0, by1 - pad_c)
+                cx2 = min(W, bx1 + bw + pad_c)
+                cy2 = min(H, by1 + bh + pad_c)
+                cw, ch = max(1, cx2 - cx1), max(1, cy2 - cy1)
+                ox = (bx1 - cx1) * S
+                oy = (by1 - cy1) * S
 
             surf = Image.new("RGBA", (cw * S, ch * S), (0, 0, 0, 0))
             draw = ImageDraw.Draw(surf)
-            s_font = self.get_font(style, fs * S)
-
-            ox = (bx1 - cx1) * S
-            oy = (by1 - cy1) * S
 
             if plan["direction"] == "h":
                 lines_str = plan["lines"]
                 for row_text, ry in zip(plan["lines"], plan["row_ys"]):
                     px = ox + plan["center_x"] * S
                     py = oy + ry * S
-                    self._draw_text_with_concentric_stroke(
-                        draw, (px, py), row_text, s_font, fg, stroke_col, stroke_px, anchor="mm"
+                    self._draw_horizontal_line_with_fallback(
+                        draw, (px, py), row_text, style, fs * S, fg, stroke_col, stroke_px
                     )
             else:
                 cols = plan["cols"]
-                lines_str = ["".join(t.text for t in c) for c in cols]
+                lines_str = ["".join(t.text for t in c if t.kind != "space") for c in cols]
                 cell_s = plan["cell"] * S
                 step_s = plan["char_step"] * S
 
@@ -1214,6 +1812,9 @@ class BubbleFitCJKRenderer:
                     cur_y = oy + col_y0 * S
 
                     for tok in col_tokens:
+                        if tok.kind == "space":
+                            cur_y += tok.cells * step_s
+                            continue
                         tok_h = tok.cells * step_s - (step_s - cell_s)
                         py_c = cur_y + tok_h / 2.0
 
@@ -1243,14 +1844,14 @@ class BubbleFitCJKRenderer:
 
                         elif tok.kind == "tcy":
                             tcy_fs = max(10, int(round(fs * S * (0.76 if len(tok.text) == 2 else 0.65))))
-                            tcy_font = self.get_font(style, tcy_fs)
+                            tcy_font = self.get_glyph_font(style, tcy_fs, tok.text)
                             self._draw_text_with_concentric_stroke(
                                 draw, (px_c, py_c), tok.text, tcy_font, fg, stroke_col, stroke_px, anchor="mm"
                             )
 
                         elif tok.kind == "latin_rot":
                             l_fs = max(10, int(round(fs * S * 0.85)))
-                            l_font = self.get_font(style, l_fs)
+                            l_font = self.get_glyph_font(style, l_fs, tok.text)
                             bb = l_font.getbbox(tok.text)
                             tw = max(4, bb[2] - bb[0] + stroke_px * 4 + 8)
                             th = max(4, bb[3] - bb[1] + stroke_px * 4 + 8)
@@ -1263,11 +1864,12 @@ class BubbleFitCJKRenderer:
                             surf.alpha_composite(rot, (int(round(px_c - rot.width / 2)), int(round(py_c - rot.height / 2))))
 
                         elif tok.text in UPPER_RIGHT_PUNCT:
+                            g_font = self.get_glyph_font(style, fs * S, tok.text)
                             self._draw_text_with_concentric_stroke(
                                 draw,
                                 (px_c + cell_s * 0.22, py_c - cell_s * 0.22),
                                 tok.text,
-                                s_font,
+                                g_font,
                                 fg,
                                 stroke_col,
                                 stroke_px,
@@ -1277,30 +1879,71 @@ class BubbleFitCJKRenderer:
                         elif tok.text in ROTATE_90_PUNCT:
                             vform = VERTICAL_FORMS.get(tok.text)
                             if vform and tok.text != "～":
+                                g_font = self.get_glyph_font(style, fs * S, vform)
                                 self._draw_text_with_concentric_stroke(
-                                    draw, (px_c, py_c), vform, s_font, fg, stroke_col, stroke_px, anchor="mm"
+                                    draw, (px_c, py_c), vform, g_font, fg, stroke_col, stroke_px, anchor="mm"
                                 )
                             else:
                                 side = int(round(cell_s * 1.4))
                                 tmp = Image.new("RGBA", (side, side), (0, 0, 0, 0))
                                 td = ImageDraw.Draw(tmp)
+                                g_font = self.get_glyph_font(style, fs * S, tok.text)
                                 self._draw_text_with_concentric_stroke(
-                                    td, (side / 2, side / 2), tok.text, s_font, fg, stroke_col, stroke_px, anchor="mm"
+                                    td, (side / 2, side / 2), tok.text, g_font, fg, stroke_col, stroke_px, anchor="mm"
                                 )
                                 rot = tmp.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
                                 surf.alpha_composite(rot, (int(round(px_c - rot.width / 2)), int(round(py_c - rot.height / 2))))
                         else:
+                            g_font = self.get_glyph_font(style, fs * S, tok.text)
                             self._draw_text_with_concentric_stroke(
-                                draw, (px_c, py_c), tok.text, s_font, fg, stroke_col, stroke_px, anchor="mm"
+                                draw, (px_c, py_c), tok.text, g_font, fg, stroke_col, stroke_px, anchor="mm"
                             )
 
                         cur_y += tok.cells * step_s
 
-            down = surf.resize((cw, ch), Image.Resampling.LANCZOS)
-            text_layer.alpha_composite(down, (cx1, cy1))
-            base_img.alpha_composite(down, (cx1, cy1))
+            if is_rotated:
+                # Positive `angle` = clockwise rotation -> PIL.rotate(-angle)
+                rot_surf = surf.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
+                dw = max(1, int(round(rot_surf.width / S)))
+                dh = max(1, int(round(rot_surf.height / S)))
+                down = rot_surf.resize((dw, dh), Image.Resampling.LANCZOS)
+                page_cx = geom["bx1"] + geom["bw"] / 2.0 + dx_nudge
+                page_cy = geom["by1"] + geom["bh"] / 2.0 + dy_nudge
+                paste_x = int(round(page_cx - dw / 2.0))
+                paste_y = int(round(page_cy - dh / 2.0))
+                # Clip safely to page boundaries
+                src_x1 = max(0, -paste_x)
+                src_y1 = max(0, -paste_y)
+                src_x2 = min(dw, W - paste_x)
+                src_y2 = min(dh, H - paste_y)
+                if src_x2 > src_x1 and src_y2 > src_y1:
+                    sub = down.crop((src_x1, src_y1, src_x2, src_y2))
+                    dst_x = max(0, paste_x)
+                    dst_y = max(0, paste_y)
+                    text_layer.alpha_composite(sub, (dst_x, dst_y))
+                    base_img.alpha_composite(sub, (dst_x, dst_y))
+                    alpha_np = np.array(sub.getchannel("A"))
+                    ay, ax = np.nonzero(alpha_np > 20)
+                    render_bbox = (
+                        [int(dst_x + ax.min()), int(dst_y + ay.min()), int(dst_x + ax.max() + 1), int(dst_y + ay.max() + 1)]
+                        if ax.size > 0
+                        else [int(v) for v in item["bbox"]]
+                    )
+                else:
+                    render_bbox = [int(v) for v in item["bbox"]]
+            else:
+                down = surf.resize((cw, ch), Image.Resampling.LANCZOS)
+                text_layer.alpha_composite(down, (cx1, cy1))
+                base_img.alpha_composite(down, (cx1, cy1))
+                alpha_np = np.array(down.getchannel("A"))
+                ay, ax = np.nonzero(alpha_np > 20)
+                render_bbox = (
+                    [int(cx1 + ax.min()), int(cy1 + ay.min()), int(cx1 + ax.max() + 1), int(cy1 + ay.max() + 1)]
+                    if ax.size > 0
+                    else [int(v) for v in item["bbox"]]
+                )
 
-            page_meta[str(reg["id"])] = {
+            rmeta: Dict[str, Any] = {
                 "font_size": fs,
                 "direction": plan["direction"],
                 "lines": lines_str,
@@ -1308,6 +1951,18 @@ class BubbleFitCJKRenderer:
                 "fg_color": list(fg),
                 "has_stroke": stroke_col is not None,
                 "align_spread_px": round(float(plan.get("align_spread", 0.0)), 2),
+                "render_bbox": render_bbox,
             }
+            if is_rotated:
+                rmeta["angle"] = round(angle, 1)
+            if item.get("layout_group"):
+                rmeta["layout_group"] = item["layout_group"]
+            if item.get("group_layout_bbox"):
+                rmeta["layout_bbox"] = item["group_layout_bbox"]
+            if item.get("group_aligned_top"):
+                rmeta["group_aligned_top"] = True
+            if geom.get("carved_obstacle"):
+                rmeta["carved_obstacle"] = True
+            page_meta[str(reg["id"])] = rmeta
 
         return np.array(base_img.convert("RGB")), np.array(text_layer), page_meta

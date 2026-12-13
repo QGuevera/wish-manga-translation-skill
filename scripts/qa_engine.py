@@ -163,6 +163,18 @@ def extract_bubble_interior_mask(
     return m, (rx1, ry1, rx2, ry2)
 
 
+def _filter_dark_obstacles(dark_mask: np.ndarray, min_area: int = 18) -> np.ndarray:
+    """Keep only non-trivial connected dark artwork/print components inside a bright bubble."""
+    if not np.any(dark_mask):
+        return np.zeros_like(dark_mask, dtype=bool)
+    n_l, labels, stats, _ = cv2.connectedComponentsWithStats(dark_mask.astype(np.uint8), connectivity=8)
+    keep = np.zeros(n_l, dtype=bool)
+    for i in range(1, n_l):
+        if int(stats[i, cv2.CC_STAT_AREA]) >= min_area:
+            keep[i] = True
+    return keep[labels]
+
+
 def evaluate_region(
     rendered_rgb: np.ndarray,
     clean_rgb: np.ndarray,
@@ -171,21 +183,31 @@ def evaluate_region(
     meta: Optional[Dict[str, Any]],
     page_h: int,
     custom_mask: Optional[np.ndarray] = None,
+    text_alpha: Optional[np.ndarray] = None,
+    other_panels: Optional[List[Tuple[int, int, int, int]]] = None,
+    sibling_boxes: Optional[List[List[int]]] = None,
 ) -> Dict[str, Any]:
     H, W = rendered_rgb.shape[:2]
     is_bubble = bool(gt_region.get("has_bubble", True))
+    use_bbox_only = bool(gt_region.get("use_bbox_only", False))
     gt_bbox = gt_region.get("bbox_override") or gt_region["bbox"]
     gt_dir = gt_region.get("direction", "v")
     gt_style = gt_region.get("style", "dialogue")
     gt_text = str(gt_region.get("translation", ""))
     gt_text_clean = gt_text.replace("|", "")
+    self_render_bbox = meta.get("render_bbox") if (meta and isinstance(meta.get("render_bbox"), list) and len(meta["render_bbox"]) == 4) else None
+    group_layout_bbox = meta.get("layout_bbox") if (meta and isinstance(meta.get("layout_bbox"), list) and len(meta["layout_bbox"]) == 4) else None
+    group_aligned_top = bool(meta.get("group_aligned_top", False)) if meta else False
+    eval_bbox = group_layout_bbox if ((not is_bubble) and group_layout_bbox is not None) else gt_bbox
 
-    if custom_mask is not None and np.any(custom_mask > 127):
+    if use_bbox_only:
+        bmask, (bx1, by1, bx2, by2) = extract_bubble_interior_mask(full_bubble_mask, eval_bbox, False)
+    elif custom_mask is not None and np.any(custom_mask > 127):
         ys_cm, xs_cm = np.nonzero(custom_mask > 127)
         bmask = custom_mask
         bx1, by1, bx2, by2 = int(xs_cm.min()), int(ys_cm.min()), int(xs_cm.max()) + 1, int(ys_cm.max()) + 1
     else:
-        bmask, (bx1, by1, bx2, by2) = extract_bubble_interior_mask(full_bubble_mask, gt_bbox, is_bubble)
+        bmask, (bx1, by1, bx2, by2) = extract_bubble_interior_mask(full_bubble_mask, eval_bbox, is_bubble)
     bw = max(1, bx2 - bx1)
     bh = max(1, by2 - by1)
     min_dim = min(bw, bh)
@@ -195,21 +217,86 @@ def evaluate_region(
     sy1 = max(0, min(by1, int(gt_bbox[1])) - pad_s)
     sx2 = min(W, max(bx2, int(gt_bbox[2])) + pad_s)
     sy2 = min(H, max(by2, int(gt_bbox[3])) + pad_s)
+    if self_render_bbox is not None:
+        sx1 = min(sx1, max(0, int(self_render_bbox[0]) - 6))
+        sy1 = min(sy1, max(0, int(self_render_bbox[1]) - 6))
+        sx2 = max(sx2, min(W, int(self_render_bbox[2]) + 6))
+        sy2 = max(sy2, min(H, int(self_render_bbox[3]) + 6))
+
+    bmask_local = bmask[sy1:sy2, sx1:sx2] > 127
+    win_h, win_w = bmask_local.shape[:2]
+
+    # Build exclusion mask for adjacent panels and sibling rendered regions so padding never leaks across panels
+    excluded_local = np.zeros((win_h, win_w), dtype=bool)
+    if other_panels:
+        for px1, py1, px2, py2 in other_panels:
+            lx1 = max(0, int(px1) - sx1)
+            ly1 = max(0, int(py1) - sy1)
+            lx2 = min(win_w, int(px2) - sx1)
+            ly2 = min(win_h, int(py2) - sy1)
+            if lx2 > lx1 and ly2 > ly1:
+                excluded_local[ly1:ly2, lx1:lx2] = True
+        # Never mask pixels inside THIS region's own bubble/bbox if a bubble spans a panel border
+        excluded_local &= (~bmask_local)
+
+    if sibling_boxes:
+        self_box_local = np.zeros((win_h, win_w), dtype=bool)
+        if self_render_bbox is not None:
+            rx1 = max(0, int(self_render_bbox[0]) - 2 - sx1)
+            ry1 = max(0, int(self_render_bbox[1]) - 2 - sy1)
+            rx2 = min(win_w, int(self_render_bbox[2]) + 2 - sx1)
+            ry2 = min(win_h, int(self_render_bbox[3]) + 2 - sy1)
+            if rx2 > rx1 and ry2 > ry1:
+                self_box_local[ry1:ry2, rx1:rx2] = True
+        for sb in sibling_boxes:
+            lx1 = max(0, int(sb[0]) - 1 - sx1)
+            ly1 = max(0, int(sb[1]) - 1 - sy1)
+            lx2 = min(win_w, int(sb[2]) + 1 - sx1)
+            ly2 = min(win_h, int(sb[3]) + 1 - sy1)
+            if lx2 > lx1 and ly2 > ly1:
+                sib_m = np.zeros((win_h, win_w), dtype=bool)
+                sib_m[ly1:ly2, lx1:lx2] = True
+                if self_render_bbox is not None:
+                    excluded_local |= (sib_m & (~self_box_local))
+                else:
+                    excluded_local |= (sib_m & (~bmask_local))
 
     diff = np.max(
         np.abs(rendered_rgb[sy1:sy2, sx1:sx2].astype(np.int16) - clean_rgb[sy1:sy2, sx1:sx2].astype(np.int16)),
         axis=2,
     )
-    ink_local = diff > 24
+    ink_local = (diff > 24) & (~excluded_local)
 
-    if is_bubble:
+    if is_bubble and not use_bbox_only:
         other_bubbles = (full_bubble_mask[sy1:sy2, sx1:sx2] > 127) & (bmask[sy1:sy2, sx1:sx2] == 0)
         ink_local = ink_local & (~other_bubbles)
+    else:
+        other_bubbles = np.zeros((win_h, win_w), dtype=bool)
+
+    if self_render_bbox is not None:
+        own_roi = np.zeros((win_h, win_w), dtype=bool)
+        rx1 = max(0, int(self_render_bbox[0]) - 3 - sx1)
+        ry1 = max(0, int(self_render_bbox[1]) - 3 - sy1)
+        rx2 = min(win_w, int(self_render_bbox[2]) + 3 - sx1)
+        ry2 = min(win_h, int(self_render_bbox[3]) + 3 - sy1)
+        if rx2 > rx1 and ry2 > ry1:
+            own_roi[ry1:ry2, rx1:rx2] = True
+        ink_local = ink_local & own_roi
+
+    # True rendered glyph mask from RGBA text layer when available (sees black-on-black occlusion!)
+    glyph_local = None
+    if text_alpha is not None:
+        gl = (text_alpha[sy1:sy2, sx1:sx2] > 45) & (~excluded_local) & (~other_bubbles)
+        if self_render_bbox is not None:
+            gl = gl & own_roi
+        if np.any(gl):
+            glyph_local = gl
+            # Union with ink_local so black-on-black pixels also participate in overflow/center metrics
+            ink_local = ink_local | gl
 
     ink_px = int(np.sum(ink_local))
-    bmask_local = bmask[sy1:sy2, sx1:sx2] > 127
 
-    erode_r = max(2, min(10, int(round(min_dim * 0.025)))) if is_bubble else 0
+    erode_r = max(2, min(10, int(round(min_dim * 0.025)))) if (is_bubble and not use_bbox_only) else 0
     if erode_r > 0:
         ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_r + 1, 2 * erode_r + 1))
         safe_local = cv2.erode(bmask_local.astype(np.uint8), ker) > 0
@@ -218,7 +305,34 @@ def evaluate_region(
     else:
         safe_local = bmask_local
 
-    bmask_u8 = bmask_local.astype(np.uint8)
+    ren_gray = cv2.cvtColor(rendered_rgb[sy1:sy2, sx1:sx2], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    cln_gray = cv2.cvtColor(clean_rgb[sy1:sy2, sx1:sx2], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    bg_med = float(np.median(cln_gray[bmask_local])) if np.any(bmask_local) else 255.0
+
+    # Detect existing dark artwork/print obstacles inside bright bubbles (e.g. retained '150万')
+    dark_obs_local = np.zeros((win_h, win_w), dtype=bool)
+    if is_bubble and not use_bbox_only and bg_med > 205.0:
+        dark_obs_local = _filter_dark_obstacles(safe_local & (cln_gray < 140.0), min_area=max(18, int(min_dim * 0.12)))
+
+    # Compute optical center on obstacle-carved interior when a bright bubble contains large retained art
+    bmask_for_center = bmask_local
+    if np.sum(dark_obs_local) >= 80:
+        obs_pad = max(4, min(14, int(round(min_dim * 0.03))))
+        obs_ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * obs_pad + 1, 2 * obs_pad + 1))
+        obs_dil = cv2.dilate(dark_obs_local.astype(np.uint8), obs_ker) > 0
+        carved_c = bmask_local & (~obs_dil)
+        if np.sum(carved_c) >= max(100, int(np.sum(bmask_local) * 0.25)):
+            nl_c, lbl_c = cv2.connectedComponents(carved_c.astype(np.uint8), connectivity=8)
+            gx1 = max(0, min(win_w, int(gt_bbox[0]) - sx1))
+            gy1 = max(0, min(win_h, int(gt_bbox[1]) - sy1))
+            gx2 = max(gx1 + 1, min(win_w, int(gt_bbox[2]) - sx1))
+            gy2 = max(gy1 + 1, min(win_h, int(gt_bbox[3]) - sy1))
+            u_c, c_c = np.unique(lbl_c[gy1:gy2, gx1:gx2], return_counts=True)
+            cands_c = [(int(cnt), int(uid)) for uid, cnt in zip(u_c, c_c) if uid != 0]
+            if cands_c:
+                bmask_for_center = lbl_c == max(cands_c)[1]
+
+    bmask_u8 = bmask_for_center.astype(np.uint8)
     dist_map = cv2.distanceTransform(np.pad(bmask_u8, 1, mode="constant", constant_values=0), cv2.DIST_L2, 5)[
         1:-1, 1:-1
     ].astype(np.float64)
@@ -233,6 +347,8 @@ def evaluate_region(
         opt_cx = (bx1 + bx2) / 2.0 - sx1
 
     overflow_ratio = 1.0
+    occlusion_ratio = 0.0
+    occluded_px = 0
     margin_clearance_ratio = 0.0
     fill_ratio = 0.0
     centroid_offset = 1.0
@@ -241,28 +357,48 @@ def evaluate_region(
     est_font_size = float(meta["font_size"]) if (meta and meta.get("font_size")) else 0.0
 
     if ink_px >= 10:
-        if is_bubble:
+        if is_bubble and not use_bbox_only:
             outside_px = int(np.sum(ink_local & (~safe_local)))
         else:
             slack = max(12, int(min_dim * 0.25))
             allow = np.zeros_like(bmask_local, dtype=bool)
-            ax1 = max(0, int(gt_bbox[0]) - slack - sx1)
-            ay1 = max(0, int(gt_bbox[1]) - slack - sy1)
-            ax2 = min(allow.shape[1], int(gt_bbox[2]) + slack - sx1)
-            ay2 = min(allow.shape[0], int(gt_bbox[3]) + slack - sy1)
+            ax1 = max(0, int(eval_bbox[0]) - slack - sx1)
+            ay1 = max(0, int(eval_bbox[1]) - slack - sy1)
+            ax2 = min(allow.shape[1], int(eval_bbox[2]) + slack - sx1)
+            ay2 = min(allow.shape[0], int(eval_bbox[3]) + slack - sy1)
             allow[ay1:ay2, ax1:ax2] = True
             outside_px = int(np.sum(ink_local & (~allow)))
         overflow_ratio = outside_px / max(1, ink_px)
 
+        # Real occlusion check against retained dark ink/artwork inside bright bubbles
+        if np.any(dark_obs_local):
+            if glyph_local is not None:
+                occluded_px = int(np.sum(glyph_local & dark_obs_local))
+                occlusion_ratio = occluded_px / max(1, int(np.sum(glyph_local)))
+            else:
+                k_occ = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                ink_zone = cv2.dilate(ink_local.astype(np.uint8), k_occ) > 0
+                occluded_px = int(np.sum(ink_zone & dark_obs_local))
+                occlusion_ratio = occluded_px / max(1, int(np.sum(ink_zone)))
+
         iy, ix = np.nonzero(ink_local)
-        ink_cx = float(np.mean(ix))
-        ink_cy = float(np.mean(iy))
-        aspect = max(bw / max(1.0, bh), bh / max(1.0, bw))
-        if (not is_bubble) and aspect > 2.5:
-            # Per-axis normalization for wide horizontal banners / tall vertical strips
-            centroid_offset = math.hypot((ink_cx - opt_cx) / max(1.0, float(bw)), (ink_cy - opt_cy) / max(1.0, float(bh)))
+        # Optical center: blend ink-mass centroid & glyph-bbox midpoint so trailing ellipses `……` don't skew vertical center
+        ink_cx = 0.5 * (float(np.mean(ix)) + 0.5 * (float(ix.min()) + float(ix.max())))
+        ink_cy = 0.5 * (float(np.mean(iy)) + 0.5 * (float(iy.min()) + float(iy.max())))
+        # Use obstacle-carved extent when computing aspect ratio for normalization
+        cy_m, cx_m = np.nonzero(bmask_for_center)
+        eff_bw = float(cx_m.max() - cx_m.min() + 1) if cx_m.size > 0 else float(bw)
+        eff_bh = float(cy_m.max() - cy_m.min() + 1) if cy_m.size > 0 else float(bh)
+        eff_min = max(1.0, min(eff_bw, eff_bh))
+        aspect = max(eff_bw / max(1.0, eff_bh), eff_bh / max(1.0, eff_bw))
+        if group_aligned_top and not is_bubble:
+            # Top-aligned unboxed monologue columns intentionally anchor at shared group top
+            centroid_offset = abs(ink_cx - opt_cx) / max(1.0, eff_bw)
+        elif aspect > 2.5:
+            # Per-axis normalization for tall narrow shout bubbles & wide horizontal banners
+            centroid_offset = math.hypot((ink_cx - opt_cx) / max(1.0, eff_bw), (ink_cy - opt_cy) / max(1.0, eff_bh))
         else:
-            centroid_offset = math.hypot(ink_cx - opt_cx, ink_cy - opt_cy) / max(1.0, float(min_dim))
+            centroid_offset = math.hypot(ink_cx - opt_cx, ink_cy - opt_cy) / eff_min
 
         ink_w = float(ix.max() - ix.min() + 1)
         ink_h = float(iy.max() - iy.min() + 1)
@@ -273,15 +409,13 @@ def evaluate_region(
             n_chars = max(1, len(re.sub(r"\s+", "", gt_text_clean)))
             est_font_size = math.sqrt((ink_w * ink_h) / max(1, n_chars)) * 0.85
 
-        if is_bubble:
+        if is_bubble and not use_bbox_only:
             ink_dists = dist_map[ink_local]
             p5_dist = float(np.percentile(ink_dists, 5))
             margin_clearance_ratio = p5_dist / max(8.0, est_font_size)
         else:
             margin_clearance_ratio = 0.45
 
-        ren_gray = cv2.cvtColor(rendered_rgb[sy1:sy2, sx1:sx2], cv2.COLOR_RGB2GRAY).astype(np.float32)
-        cln_gray = cv2.cvtColor(clean_rgb[sy1:sy2, sx1:sx2], cv2.COLOR_RGB2GRAY).astype(np.float32)
         ink_diffs = diff[ink_local]
         thr = float(np.percentile(ink_diffs, 60))
         core_mask = ink_local & (diff >= thr)
@@ -289,7 +423,6 @@ def evaluate_region(
             core_mask = ink_local
         contrast_delta = float(np.mean(np.abs(ren_gray[core_mask] - cln_gray[core_mask])))
 
-        bg_med = float(np.median(cln_gray[bmask_local])) if np.any(bmask_local) else 255.0
         if is_bubble and bg_med > 240:
             mid_grey = ink_local & (ren_gray > 140) & (ren_gray < 235)
             mid_ratio = float(np.sum(mid_grey)) / max(1, ink_px)
@@ -326,6 +459,20 @@ def evaluate_region(
                         single_punct_col = True
 
             joined = "".join(clean_lines)
+            # Record explicit translator break positions (`|`, `\n`, or whitespace in gt_text)
+            explicit_breaks: set[int] = set()
+            vis_pos = 0
+            pending_sep = False
+            for ch in gt_text:
+                if ch in ("|", "｜", "\n", "\r", " ", "\t"):
+                    if vis_pos > 0:
+                        pending_sep = True
+                else:
+                    if pending_sep:
+                        explicit_breaks.add(vis_pos)
+                        pending_sep = False
+                    vis_pos += 1
+
             spans = get_cjk_word_spans(joined)
             break_pos = set()
             acc = 0
@@ -334,6 +481,8 @@ def evaluate_region(
                 break_pos.add(acc)
             total_breaks = len(break_pos)
             for bp in break_pos:
+                if bp in explicit_breaks:
+                    continue
                 for s, e in spans:
                     if e - s >= 2 and s < bp < e:
                         semantic_splits += 1
@@ -347,10 +496,12 @@ def evaluate_region(
     hard_fails = []
     if ink_px < 15:
         hard_fails.append("missing_or_invisible_text")
-    elif contrast_delta < 75:
+    elif contrast_delta < 75 and occluded_px < 35:
         hard_fails.append("low_contrast_invisible")
     if overflow_ratio > 0.05:
         hard_fails.append("severe_overflow")
+    if occlusion_ratio > 0.045 and occluded_px >= 35:
+        hard_fails.append("text_occludes_artwork")
     if single_punct_col:
         hard_fails.append("orphan_punctuation_column")
     if not dir_ok:
@@ -367,8 +518,12 @@ def evaluate_region(
         "jp": gt_region.get("jp", ""),
         "zh": gt_text,
         "bbox": gt_bbox,
+        "render_bbox": self_render_bbox,
         "ink_px": ink_px,
         "overflow_ratio": round(overflow_ratio, 4),
+        "occlusion_ratio": round(occlusion_ratio, 4),
+        "occluded_px": occluded_px,
+        "overlap_with": [],
         "margin_clearance": round(margin_clearance_ratio, 3),
         "fill_ratio": round(fill_ratio, 3),
         "centroid_offset": round(centroid_offset, 3),
@@ -425,13 +580,32 @@ def score_system(
         bmask = imread_unicode(mask_path, gray=True) if mask_path.exists() else np.zeros(clean_rgb.shape[:2], np.uint8)
         page_h, page_w = clean_rgb.shape[:2]
 
+        # Load RGBA text layer alpha channel when available (enables exact black-on-black occlusion check)
+        text_alpha = None
+        layer_path = rendered_dir.parent / "text_layers" / f"{page_id}_text.png"
+        if layer_path.is_file():
+            try:
+                tl = np.array(Image.open(layer_path).convert("RGBA"))
+                if tl.shape[:2] == (page_h, page_w):
+                    text_alpha = tl[:, :, 3]
+            except Exception:
+                text_alpha = None
+
+        # Detect manga panels to isolate adjacent-panel text from overflow padding (e.g. page 108)
+        try:
+            from reading_order import detect_manga_panels
+
+            panels = detect_manga_panels(clean_rgb)
+        except Exception:
+            panels = []
+
         # Match BubbleFit-CJK Voronoi split for conjoined/double bubbles sharing 1 MangaLens component!
         split_masks: Dict[int, np.ndarray] = {}
         page_regions = page_info["regions"]
         _, cc_labels, _, _ = cv2.connectedComponentsWithStats((bmask > 127).astype(np.uint8), connectivity=8)
         comp_to_regs: Dict[int, List[int]] = {}
         for r_idx, reg in enumerate(page_regions):
-            if not reg.get("has_bubble", True):
+            if not reg.get("has_bubble", True) or reg.get("use_bbox_only", False):
                 continue
             bb = reg.get("bbox_override") or reg["bbox"]
             rx1, ry1 = max(0, int(bb[0])), max(0, int(bb[1]))
@@ -470,16 +644,86 @@ def score_system(
                     split_masks[ri] = m
 
         page_meta = layout_meta.get(page_id, {})
+        all_eff_boxes: List[List[int]] = []
+        for reg in page_regions:
+            rm = page_meta.get(str(reg["id"]))
+            rb = rm.get("render_bbox") if (rm and isinstance(rm.get("render_bbox"), list) and len(rm["render_bbox"]) == 4) else None
+            all_eff_boxes.append(rb or (reg.get("bbox_override") or reg["bbox"]))
+
         page_regs = []
         dlg_sizes = []
         for r_idx, reg in enumerate(page_regions):
             rmeta = page_meta.get(str(reg["id"]))
-            res = evaluate_region(ren_rgb, clean_rgb, bmask, reg, rmeta, page_h, custom_mask=split_masks.get(r_idx))
+            bb = reg.get("bbox_override") or reg["bbox"]
+            # Identify panels belonging to this region so all OTHER panels are strictly isolated
+            own_panel_ids = set()
+            if len(panels) >= 2:
+                bb_area = max(1.0, float((bb[2] - bb[0]) * (bb[3] - bb[1])))
+                best_pi, best_ov = -1, 0.0
+                for pi, (px1, py1, px2, py2) in enumerate(panels):
+                    ix = max(0, min(bb[2], px2) - max(bb[0], px1))
+                    iy = max(0, min(bb[3], py2) - max(bb[1], py1))
+                    ov = float(ix * iy)
+                    if ov > best_ov:
+                        best_ov = ov
+                        best_pi = pi
+                    if ov / bb_area >= 0.15:
+                        own_panel_ids.add(pi)
+                if best_pi >= 0:
+                    own_panel_ids.add(best_pi)
+            other_panels = [p for pi, p in enumerate(panels) if pi not in own_panel_ids] if own_panel_ids else []
+            sib_boxes = [b for j, b in enumerate(all_eff_boxes) if j != r_idx]
+
+            res = evaluate_region(
+                ren_rgb,
+                clean_rgb,
+                bmask,
+                reg,
+                rmeta,
+                page_h,
+                custom_mask=split_masks.get(r_idx),
+                text_alpha=text_alpha,
+                other_panels=other_panels,
+                sibling_boxes=sib_boxes,
+            )
             res["page_id"] = page_id
             page_regs.append(res)
             all_regions.append(res)
             if reg.get("style", "dialogue") == "dialogue" and res["font_size"] > 0:
                 dlg_sizes.append(res["font_size"])
+
+        # Pairwise sibling rendered-text overlap check (e.g. overlapping phone article paragraphs)
+        for i in range(len(page_regs)):
+            bi = page_regs[i].get("render_bbox")
+            if not bi:
+                continue
+            ix1, iy1, ix2, iy2 = bi[0] + 1, bi[1] + 1, bi[2] - 1, bi[3] - 1
+            if ix2 <= ix1 or iy2 <= iy1:
+                continue
+            area_i = float((ix2 - ix1) * (iy2 - iy1))
+            for j in range(i + 1, len(page_regs)):
+                bj = page_regs[j].get("render_bbox")
+                if not bj:
+                    continue
+                jx1, jy1, jx2, jy2 = bj[0] + 1, bj[1] + 1, bj[2] - 1, bj[3] - 1
+                if jx2 <= jx1 or jy2 <= jy1:
+                    continue
+                ox1, oy1 = max(ix1, jx1), max(iy1, jy1)
+                ox2, oy2 = min(ix2, jx2), min(iy2, jy2)
+                if ox2 <= ox1 or oy2 <= oy1:
+                    continue
+                ov_area = float((ox2 - ox1) * (oy2 - oy1))
+                min_area = max(1.0, min(area_i, float((jx2 - jx1) * (jy2 - jy1))))
+                if ov_area >= 24.0 and (ov_area / min_area) >= 0.03:
+                    if text_alpha is not None:
+                        if int(np.sum(text_alpha[oy1:oy2, ox1:ox2] > 45)) < 16:
+                            continue
+                    for a_idx, b_idx in ((i, j), (j, i)):
+                        other_id = page_regs[b_idx]["region_id"]
+                        if other_id not in page_regs[a_idx]["overlap_with"]:
+                            page_regs[a_idx]["overlap_with"].append(other_id)
+                        if "text_overlap" not in page_regs[a_idx]["hard_fails"]:
+                            page_regs[a_idx]["hard_fails"].append("text_overlap")
 
         if len(dlg_sizes) >= 2:
             m_sz = sum(dlg_sizes) / len(dlg_sizes)
@@ -608,6 +852,8 @@ def score_system(
             "regions_evaluated": len(all_regions),
             "hard_fail_count": total_hard_fails,
             "avg_overflow_pct": round(100.0 * sum(r["overflow_ratio"] for r in all_regions) / N, 2),
+            "occlusion_fail_count": sum(1 for r in all_regions if "text_occludes_artwork" in r["hard_fails"]),
+            "overlap_fail_count": sum(1 for r in all_regions if "text_overlap" in r["hard_fails"]),
             "avg_margin_clearance": round(sum(r["margin_clearance"] for r in all_regions) / N, 3),
             "avg_fill_ratio": round(sum(r["fill_ratio"] for r in all_regions) / N, 3),
             "avg_centroid_offset": round(sum(r["centroid_offset"] for r in all_regions) / N, 3),
@@ -638,10 +884,13 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
         for r in pdata.get("regions", []):
             total_bubbles += 1
             ov = r["overflow_ratio"]
+            occ = float(r.get("occlusion_ratio", 0.0))
+            occ_px = int(r.get("occluded_px", 0))
             off = r["centroid_offset"]
             passed = (
                 len(r["hard_fails"]) == 0
                 and ov <= 0.015
+                and not (occ > 0.018 and occ_px >= 18)
                 and off <= 0.15
                 and r["kinsoku_violations"] == 0
                 and (not r["single_punct_col"])
@@ -660,6 +909,14 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
                 hints.append("译文含残留日文假名，请完整翻译为中文或若为拟声词则设 skip: true")
             if "markup_leak" in reasons:
                 hints.append("译文含标记残留（如 **/[BR]/TODO），请清理")
+            if "text_occludes_artwork" in reasons:
+                hints.append(f"译文遮挡原图元素/保留印刷字({occ*100:.1f}%, {occ_px}px)：请用 bbox_override + use_bbox_only 或 offset_xy 避让原图元素")
+            elif occ > 0.018 and occ_px >= 18:
+                reasons.append("mild_occlusion")
+                hints.append(f"轻微遮挡原图元素({occ*100:.1f}%)：建议微调 offset_xy 或 bbox_override 避让")
+            if "text_overlap" in reasons:
+                ov_ids = r.get("overlap_with") or []
+                hints.append(f"与同页区域 {ov_ids} 发生叠字：请检查 bbox_override / font_scale / angle 或拆开落版区")
             if ov > 0.05:
                 hints.append(f"严重溢出({ov*100:.1f}%)：建议精简译文字数、加 '|' 断句、或设 font_scale: 0.85；若非对话则设 skip: true")
             elif ov > 0.015:
@@ -708,6 +965,8 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
                     "rendered_lines": r.get("lines") or [],
                     "font_size": r["font_size"],
                     "overflow_pct": round(ov * 100.0, 2),
+                    "occlusion_pct": round(occ * 100.0, 2),
+                    "overlap_with": r.get("overlap_with") or [],
                     "centroid_offset": r["centroid_offset"],
                     "contrast_delta": r["contrast_delta"],
                     "bbox": r.get("bbox"),
