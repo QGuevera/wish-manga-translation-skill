@@ -217,6 +217,7 @@ def _classify_bg_and_budget(
     bbox: List[int],
     has_bubble: bool,
     page_h: int,
+    text_mask: Any = None,
 ) -> Tuple[str, str, int]:
     """Infer background category, default style hint, and comfortable CJK char budget."""
     import cv2
@@ -228,8 +229,23 @@ def _classify_bg_and_budget(
     x2, y2 = min(W, x2), min(H, y2)
     crop = clean_rgb[y1:y2, x1:x2]
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY) if crop.size else np.array([[255]], dtype=np.uint8)
-    med = float(np.median(gray))
-    std = float(np.std(gray))
+    samples = gray.ravel()
+    if text_mask is not None and crop.size:
+        tm_crop = text_mask[y1:y2, x1:x2]
+        if tm_crop.shape == gray.shape:
+            # Exclude text strokes so raw images classify background accurately without pre-inpainting
+            non_text = tm_crop < 35
+            bg_vals = gray[non_text]
+            if bg_vals.size < 16:
+                px1, py1 = max(0, x1 - 6), max(0, y1 - 6)
+                px2, py2 = min(W, x2 + 6), min(H, y2 + 6)
+                pad_gray = cv2.cvtColor(clean_rgb[py1:py2, px1:px2], cv2.COLOR_RGB2GRAY)
+                pad_tm = text_mask[py1:py2, px1:px2]
+                bg_vals = pad_gray[pad_tm < 35]
+            if bg_vals.size >= 16:
+                samples = bg_vals
+    med = float(np.median(samples))
+    std = float(np.std(samples))
 
     if has_bubble:
         bg_type = "white_bubble" if med > 210 else ("dark_bubble" if med < 110 else "toned_bubble")
@@ -545,6 +561,11 @@ def cmd_extract(args: argparse.Namespace) -> None:
         H, W = raw_rgb.shape[:2]
         clean_rgb = np.array(Image.open(ep.clean_path).convert("RGB"))
         bmask = np.array(Image.open(ep.mask_path).convert("L"))
+        tmask = np.array(Image.open(ep.text_mask_path).convert("L")) if ep.text_mask_path.is_file() else None
+        if tmask is not None and tmask.shape != (H, W):
+            import cv2 as _cv2
+
+            tmask = _cv2.resize(tmask, (W, H), interpolation=_cv2.INTER_LINEAR)
 
         parsed_regs = []
         for r in ep.raw_regions:
@@ -560,7 +581,9 @@ def cmd_extract(args: argparse.Namespace) -> None:
             direction = r.get("direction", "v")
             if direction not in ("v", "h"):
                 direction = "h" if (x2 - x1) > (y2 - y1) * 1.35 else "v"
-            bg_type, style_hint, char_budget = _classify_bg_and_budget(clean_rgb, bmask, bbox, has_bubble, H)
+            bg_type, style_hint, char_budget = _classify_bg_and_budget(
+                clean_rgb, bmask, bbox, has_bubble, H, text_mask=tmask
+            )
             jp_text = str(r.get("text", "")).strip()
             orig_font_px, angle_hint = _estimate_orig_font_and_angle(lines, bbox, direction)
             oflags = _ocr_flags(jp_text, has_bubble, bbox, H, orig_font_px=orig_font_px)

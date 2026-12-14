@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import runpy
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -20,13 +22,21 @@ class CTDMask:
         from manga_translator.utils.onnx_runtime import create_inference_session, create_session_options
 
         opts = create_session_options(ort, intra_op_num_threads=3)
+        cuda_opts = {"arena_extend_strategy": "kSameAsRequested"} if device == "cuda" else None
         self.session, self.device = create_inference_session(
-            ort, model_path, device="cuda" if device == "cuda" else "cpu", sess_options=opts,
+            ort,
+            model_path,
+            device="cuda" if device == "cuda" else "cpu",
+            sess_options=opts,
+            cuda_options=cuda_opts,
         )
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = next((out.name for out in self.session.get_outputs() if out.shape == [1, 1, 1024, 1024]), None)
         if self.output_name is None:
             raise ValueError(f"Invalid CTD segmentation output: {model_path}")
+
+    def close(self):
+        self.session = None
 
     def _score(self, bgr):
         from manga_translator.detection.ctd_utils.utils.imgproc_utils import letterbox
@@ -51,6 +61,7 @@ class RegionMask:
     core: np.ndarray
     guard: np.ndarray
     route: str
+    fill_color: Optional[np.ndarray] = None
 
 
 def ellipse(radius):
@@ -102,10 +113,32 @@ def combine_probabilities(primary, auxiliary):
     return np.maximum(primary, (auxiliary.astype(np.float32) * 0.88).astype(np.uint8))
 
 
+def _detect_bubble_flat_color(raw_crop, page_prob, bubble, polygon, guard):
+    """Detect whether a speech bubble interior has a flat solid background color."""
+    b_inner = cv2.erode(bubble.astype(np.uint8), ellipse(3)) > 0
+    if np.count_nonzero(b_inner) < 48:
+        b_inner = bubble
+    poly_dil = cv2.dilate((polygon > 0).astype(np.uint8), ellipse(2)) > 0
+    ring = b_inner & guard & (~poly_dil) & (page_prob < 25)
+    samples = raw_crop[ring]
+    if len(samples) < 48:
+        samples = raw_crop[b_inner & (page_prob < 25)]
+    if len(samples) < 48:
+        return None
+    low, median, high = np.percentile(samples, [10, 50, 90], axis=0)
+    if np.max(high - low) > 6:
+        return None
+    inliers = np.max(np.abs(samples.astype(np.int16) - np.rint(median).astype(np.int16)), axis=1) <= 8
+    if float(np.mean(inliers)) >= 0.90:
+        return np.rint(median).astype(np.uint8)
+    return None
+
+
 def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, stroke_probability):
     """Assign pixel masks and preserve regions whose edits conflict or lack text pixels."""
     protected = np.zeros(raw.shape[:2], dtype=bool)
     changed_by_mtu = np.any(raw != mtu_clean, axis=2)
+    has_mtu_clean = bool(np.any(changed_by_mtu))
     proposals = []
     held = {}
 
@@ -130,12 +163,37 @@ def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, s
         bbox_rect = np.zeros_like(polygon, dtype=bool)
         bbox_rect[max(0, by1 - y1):max(0, by2 - y1), max(0, bx1 - x1):max(0, bx2 - x1)] = True
         reg_angle = abs(float(region.get("angle") or 0.0))
+        fill_color = None
 
         if region.get("has_bubble") and np.count_nonzero(interior) >= 0.65 * np.count_nonzero(polygon):
-            bbox_text = bbox_rect & bubble & (cv2.dilate((page_prob >= 35).astype(np.uint8), ellipse(3)) > 0)
-            mask = changed_by_mtu[area] & (guard | bbox_text) & (bubble | (polygon > 0))
-            core = (page_prob >= 112) & (polygon > 0)
-            route = "bubble"
+            if has_mtu_clean:
+                bbox_text = bbox_rect & bubble & (cv2.dilate((page_prob >= 35).astype(np.uint8), ellipse(3)) > 0)
+                mask = changed_by_mtu[area] & (guard | bbox_text) & (bubble | (polygon > 0))
+                core = (page_prob >= 112) & (polygon > 0)
+                route = "bubble"
+            else:
+                allowed = (guard | bbox_rect) & bubble
+                b_flat = _detect_bubble_flat_color(raw[area], page_prob, bubble, polygon, guard)
+                if b_flat is not None:
+                    radius = min(6, max(3, round(width * 0.14)))
+                    mask_p, core_p = stroke_mask(page_prob, allowed, radius)
+                    bubble_safe = cv2.erode(bubble.astype(np.uint8), ellipse(1)) > 0
+                    if np.count_nonzero(bubble_safe) < 64:
+                        bubble_safe = bubble
+                    poly_near = (cv2.dilate(polygon, ellipse(4)) > 0) & bubble_safe
+                    ink_diff = np.max(np.abs(raw[area].astype(np.int16) - b_flat.astype(np.int16)), axis=2) > 18
+                    ink_local = poly_near & ink_diff
+                    ink_dil = (cv2.dilate(ink_local.astype(np.uint8), ellipse(2)) > 0) & allowed
+                    mask = mask_p | ink_dil
+                    core = core_p | ink_local
+                    if np.count_nonzero(mask) < 8:
+                        mask, core = stroke_mask(stroke_probability()[area], allowed, radius)
+                    fill_color = b_flat
+                    route = "bubble_flat"
+                else:
+                    radius = min(5, max(2, round(width * 0.12)))
+                    mask, core = stroke_mask(stroke_probability()[area], allowed, radius)
+                    route = "stroke"
         elif region.get("has_bubble") and reg_angle >= 10.0 and np.count_nonzero(bbox_rect & bubble) >= 200:
             # Tilted/diagonal speech bubble: restrict cleanup strictly to the enclosing bubble CC
             n_b, b_lbl, b_st, _ = cv2.connectedComponentsWithStats((bubble & bbox_rect).astype(np.uint8), connectivity=8)
@@ -146,7 +204,16 @@ def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, s
                 allowed_cc = bubble & bbox_rect
             radius = min(6, max(3, round(width * 0.06)))
             mask, core = stroke_mask(stroke_probability()[area], allowed_cc, radius)
-            mask |= changed_by_mtu[area] & allowed_cc & (page_prob >= 25)
+            if has_mtu_clean:
+                mask |= changed_by_mtu[area] & allowed_cc & (page_prob >= 25)
+            else:
+                b_flat = _detect_bubble_flat_color(raw[area], page_prob, allowed_cc, np.zeros_like(polygon), allowed_cc)
+                if b_flat is not None and np.any(mask):
+                    # Catch isolated punctuation dots (e.g. '!' / '?' dots) near detected diagonal text
+                    cc_safe = cv2.erode(allowed_cc.astype(np.uint8), ellipse(2)) > 0
+                    near_txt = (cv2.dilate(mask.astype(np.uint8), ellipse(18)) > 0) & cc_safe
+                    ink_dot = near_txt & (np.max(np.abs(raw[area].astype(np.int16) - b_flat.astype(np.int16)), axis=2) > 22)
+                    mask |= (cv2.dilate(ink_dot.astype(np.uint8), ellipse(2)) > 0) & cc_safe
             guard = allowed_cc
             route = "stroke"
         else:
@@ -157,7 +224,7 @@ def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, s
             held[region_id] = "no_reliable_text_mask"
             protected[area] |= guard
             continue
-        proposals.append(RegionMask(region_id, bounds, mask, core, guard, route))
+        proposals.append(RegionMask(region_id, bounds, mask, core, guard, route, fill_color=fill_color))
 
     while True:
         conflicts = []
@@ -208,9 +275,13 @@ async def repair_page(raw, mtu_clean, probability, approved, inpaint, *, allow_f
             output[area][region.mask] = mtu_clean[area][region.mask]
             applied[area] |= region.mask
             routes[region.region_id] = "bubble"
+        elif region.route == "bubble_flat" and region.fill_color is not None:
+            output[area][region.mask] = region.fill_color
+            applied[area] |= region.mask
+            routes[region.region_id] = "bubble_flat"
 
     for region in approved:
-        if region.route == "bubble":
+        if region.route in ("bubble", "bubble_flat"):
             continue
         area = slices(region.box)
         selected = region.mask & ~applied[area]
@@ -252,6 +323,8 @@ def capture(native_dir, mtu_args):
                 raise RuntimeError(f"Could not encode detector mask for {source}")
             target = native_dir / f"{Path(source).stem}.png"
             target.write_bytes(png.tobytes())
+        if str(getattr(config.inpainter, "inpainter", "")).lower().endswith("original"):
+            return ctx.img_rgb
         return await inpaint(self, config, ctx)
 
     MangaTranslator._run_inpainting = capture_inpainting
@@ -276,6 +349,9 @@ async def repair(config_path, request_path, result_dir, ctd_path):
             device = "cuda"
         elif torch.backends.mps.is_available():
             device = "mps"
+    if device == "cuda" and str(config.inpainter.inpainting_precision).lower() == "bf16":
+        if not (hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported()):
+            config.inpainter.inpainting_precision = "fp32"
     cv2.setNumThreads(3)
 
     async def inpaint(crop, mask):
@@ -287,8 +363,12 @@ async def repair(config_path, request_path, result_dir, ctd_path):
             return np.array(image.convert(mode))
 
     requests = json.loads(request_path.read_text(encoding="utf-8-sig"))
-    results = {}
+
+    # Phase 1: Plan every page and run CTD strictly before PyTorch LaMa is loaded,
+    # then destroy the ONNX Runtime CUDA session so ORT Arena and PyTorch never coexist in VRAM.
+    planned = []
     ctd = None
+    ctd_device_used = None
     for page_id, page in requests.items():
         raw = read(page["raw_path"], "RGB")
         mtu_clean = read(page["clean_path"], "RGB")
@@ -302,11 +382,12 @@ async def repair(config_path, request_path, result_dir, ctd_path):
         fused = None
 
         def stroke_probability():
-            nonlocal ctd, fused
+            nonlocal ctd, ctd_device_used, fused
             if fused is None:
                 try:
                     if ctd is None:
                         ctd = CTDMask(ctd_path, device=device)
+                        ctd_device_used = ctd.device
                     fused = combine_probabilities(probability, ctd(raw))
                 except Exception as exc:
                     raise RuntimeError(f"Required CTD inference failed on page {page_id} using {ctd_path}: {exc}") from exc
@@ -314,11 +395,36 @@ async def repair(config_path, request_path, result_dir, ctd_path):
 
         approved, held, _ = plan_page(probability, bubble, raw, mtu_clean, page["regions"], set(page["erase_ids"]),
                                       stroke_probability=stroke_probability)
-        cleaned, routes, applied = await repair_page(raw, mtu_clean, probability if fused is None else fused,
-                                                      approved, inpaint)
+        used_ctd = fused is not None
+        needs_prob = any(r.route == "stroke" for r in approved)
+        prob_for_repair = (fused if used_ctd else probability) if needs_prob else None
+        planned.append((page_id, page, approved, held, used_ctd, prob_for_repair))
+
+    if ctd is not None:
+        ctd.close()
+        del ctd
+        ctd = None
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
+    # Phase 2: Repair every page (flat fills first; lazy-load PyTorch LaMa bf16 only if a complex crop needs it).
+    results = {}
+    for page_id, page, approved, held, used_ctd, prob_for_repair in planned:
+        raw = read(page["raw_path"], "RGB")
+        mtu_clean = read(page["clean_path"], "RGB")
+        prob_arr = prob_for_repair if prob_for_repair is not None else np.zeros(raw.shape[:2], dtype=np.uint8)
+        cleaned, routes, applied = await repair_page(raw, mtu_clean, prob_arr, approved, inpaint)
         Image.fromarray(cleaned).save(result_dir / f"{page_id}.png")
-        results[page_id] = {"held": held, "routes": routes, "mask_pixels": int(np.count_nonzero(applied)),
-                            "ctd_device": ctd.device if fused is not None else None}
+        results[page_id] = {
+            "held": held,
+            "routes": routes,
+            "mask_pixels": int(np.count_nonzero(applied)),
+            "ctd_device": ctd_device_used if used_ctd else None,
+        }
+
+    if device == "cuda":
+        torch.cuda.empty_cache()
     (result_dir / "cleanup.json").write_text(json.dumps(results, ensure_ascii=False), encoding="utf-8")
 
 
