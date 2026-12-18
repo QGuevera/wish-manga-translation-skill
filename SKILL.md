@@ -59,8 +59,10 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
   - `<work_dir>\text_masks`：原分辨率文字检测蒙版，供 `render` 按翻译选择生成消字底图。
 - **务必看图建立语境并扫查漏框**：
   - 直接读取 `preview_sheets\preview_sheet_*.jpg`，掌握人物关系、表情情绪、气泡风格（手写/强调/常规），以及哪些橙框是背景招牌/拟声词/页码（`page_number_candidate` 必须 `skip: true`）。
-  - **重点防漏译/特殊排版扫查**：顺手确认画面中是否有 OCR 漏检或破碎识别的**手机屏幕/搜索栏、倾斜斜气泡、泡外小字台词、横折竖标题、以及与台词同泡共存的原印刷大字/数字**（如 `150万`）。**特别注意：凡 `in_bubble: true` 且带 `tilted_bubble_candidate`、`garbled_ocr_candidate` 或 `shared_tilted_bubble_ids` 的气泡（常见 OCR 乱码如 `#q44}`），几乎一定是斜排台词而非拟声词，绝不可当作拟声词直接跳过！** 必须看原图/`crop` 读出完整台词，并按第 2 步沿气泡主轴用 `angle` 补排。
-- **标题/数字/可疑 OCR 用 `crop` 放大核对**：凡涉及**章节标题、目录页、具体年龄/数字、人名、或带 `ocr_flags`（尤其 `tilted_bubble_candidate` / `garbled_ocr_candidate`）的框**，优先用一次 `crop` 合并切出原分辨率特写核对原日文（对斜气泡 `crop` 会自动附加**扶正视角图**，避免斜着看图误读假名）。
+  - **重点防漏译/防幻觉/特殊排版扫查**：
+  - 确认画面中是否有 OCR 漏检或破碎识别的**手机屏幕/搜索栏、倾斜斜气泡、泡外小字台词、横折竖标题、以及与台词同泡共存的原印刷大字/数字**（如 `150万`）。**特别注意：凡 `in_bubble: true` 且带 `tilted_bubble_candidate`、`garbled_ocr_candidate` 或 `shared_tilted_bubble_ids` 的气泡（常见 OCR 乱码如 `#q44}`），几乎一定是斜排台词而非拟声词，绝不可当作拟声词直接跳过！** 必须看原图/`crop` 读出完整台词，并按第 2 步沿气泡主轴用 `angle` 补排。
+  - **警惕 MangaOCR 幻觉**：凡带 `furigana_strip_candidate`（气泡内紧贴正文旁边的窄振假名条）、`visual_dots_only_candidate`（画面仅含 `……` 省略点却被 OCR 编出假名）或 `very_small_box` 标记的框，务必结合原图/`crop` 核实——纯振假名条应设 `skip: true, restore_raw: false` 消掉（或合并进主框），纯省略号按 `……` 翻译，切勿把幻觉词硬叠在画面上。
+- **标题/数字/可疑 OCR 用 `crop` 放大核对**：凡涉及**章节标题、目录页、具体年龄/数字、人名、或带 `ocr_flags`（尤其 `tilted_bubble_candidate` / `garbled_ocr_candidate` / `furigana_strip_candidate` / `visual_dots_only_candidate`）的框**，优先用一次 `crop` 合并切出原分辨率特写核对原日文（对斜气泡 `crop` 会自动附加**扶正视角图**，避免斜着看图误读假名）。
 
 ### 第 2 步：建术语表与分批高质量翻译（`merge-trans`）
 
@@ -82,7 +84,8 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
      - `title`：章节大标题 / 醒目大字
      - `dark_panel`：黑底/暗底反白字
      - `cute`：圆体/可爱手写感（撒娇、俏皮、带 `♡` 昵称台词，如「叫我黑子♡」）
-     - 带 `large_emphasis_candidate`（`orig_font_ratio >= 1.90`）的大字/强调泡会自动按原字大小放大且不被常规对话拉平；如原稿为整页冲击大字或特殊强调，配合 `shout`/`title`/`cute` 及 `font_scale`（`0.45`–`2.60`）或 `font_size` 精确还原压迫感。
+     - 带 `large_emphasis_candidate`（`orig_font_ratio >= 1.60`）以及 `orig_font_ratio >= 1.55` 的大字/强调泡会自动按原字大小放大且不被常规对话拉平；如原稿为整页冲击大字或特殊强调，配合 `shout`/`title`/`cute` 及 `font_scale`（`0.45`–`2.60`）或 `font_size` 精确还原压迫感。
+  - **复杂透视招牌 / 手刷美术字（可选）**：对常规气泡以外、带强透视或手刷笔触的店面招牌/雨棚等图形文字，如当前环境具备图像编辑/扩散重绘工具（如 Nano Banana），可按原图局部裁切重绘后对齐复合至招牌区域内（注意遮罩避让周边气泡与框线）；常规对白与旁白仍统一由 BubbleFit-CJK 渲染。
    - **无底框同段成组排版 (`layout_group`)**：
      - 同一画格内顶部对齐的多列无底框旁白/暗底独白会自动成组统一字号、字距与列首基线；若同段独白存在错层或跨列间距略大，显式标相同 `"layout_group": "g1"`（可选 `"group_align": "top" | "keep_y"`）即可整组同步。
    - **字数预算 (`char_budget`) 与 `|` 软断句符**：
@@ -126,7 +129,7 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
   - `final\*.png`：待发布的成品熟肉图
   - `text_layers\*_text.png`：透明 RGBA 文字层（供 QA 遮挡检测与可选 PS 导出）
   - `rendered_sheets\rendered_sheet_*.jpg`：成品 6 页总览拼图
-- 消字底图沿用 MTU ＋ CTD 笔画蒙版选择性合成（纯色直填、复杂背景局部 LaMa）；同泡内如有保留印刷字/图案（如 `150万`），嵌字引擎会自动避让已有暗色元素。消字蒙版不足或碰到保留项时，`cleanup_review` 会列出页码和区域 ID 供复核。
+- 消字底图沿用 MTU ＋ CTD 笔画蒙版选择性合成（纯色直填自动清扫气泡内振假名与外延省略号/标点、复杂背景局部 LaMa）；扩大 `bbox_override` 或设置 `angle` 时会自动同步扩大消字范围与斜泡消字路由；同泡内如有保留印刷字/图案（如 `150万`）或贴边小画（汗滴/Q版头），消字与嵌字引擎会自动避让保护。消字蒙版不足或碰到保留项时，`cleanup_review` 会列出页码和区域 ID 供复核。
 - CTD 权重固定放在 MTU 的 `models/detection/comictextdetector.pt.onnx`。`doctor` 检查权重，`cleanup_ctd_pages` 记录实际运行 CTD 的页数。缺少文字蒙版的旧项目需在新工作目录运行 `extract`。
 
 ### 第 4 步：确定性 QA + 多模态视觉审查 + 定向增量返工（最多 2 轮）
@@ -137,13 +140,13 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 
 1. **同时检查量化与画面**：
    - 阅读 `qa_summary.json`（关注 `verdict`, `total_score`, `bubble_pass_rate_pct`, `hard_fail_count`, `semantic_split_pct`, `issues_to_fix`）。
-   - QA 已内置**相邻画格隔离**（防止相邻格旁白触发误报溢出）、**原图元素遮挡检测**（`text_occludes_artwork` / `mild_occlusion`）与**相邻译文叠字检测**（`text_overlap`）。
+   - QA 已内置**相邻画格隔离**（防止相邻格旁白触发误报溢出）、**原图元素遮挡检测**（`text_occludes_artwork` / `mild_occlusion`）、**相邻译文叠字检测**（`text_overlap`），以及非阻塞 `STYLE_HINT` 提示（`residual_bubble_ink` 白泡残留暗色元素、`underfilled_bubble` 气泡过空、`size_mismatch_with_raw` 渲染字号远小于原稿），方便结合 `qa_defects_sheet.png` 快速复核。
    - `cleanup_review_count > 0` 时，优先用 `crop` 核查对应局部。
    - 若生成了 `<work_dir>\render_out\qa_defects_sheet.png`，**直接看图**核对每个问题气泡的「原图 vs 成品」对比。
    - 顺手浏览 `<work_dir>\render_out\rendered_sheets\rendered_sheet_*.jpg`，重点检查：原日文残笔、同泡保留元素遮挡、手机屏/画内文字是否漏译或叠字、英文对白是否误翻、同段无框独白是否字号列首统一、跨卷译名与目录/题栏是否一致。
 2. **何时返工与收敛节奏（控制效率，避免过度折腾）**：
    - 只要满足以下任一条件，执行一轮定向返工：`hard_fail_count > 0`、`cleanup_review_count > 0`、`bubble_pass_rate_pct < 92.0`、`semantic_split_pct > 8.0`、或视觉复核发现明显错译/排版瑕疵。
-   - **禁止修改 `_work\bubble_masks` 等底层文件**（连体双气泡已由渲染器和 QA 引擎内置 Voronoi 自动分瓣）。
+   - **禁止修改 `_work\bubble_masks` 等底层文件**（连体多气泡已由渲染器和 QA 引擎共享矩形距离 Voronoi 自动分瓣 + 拼接缝感知重心居中）。
    - 一旦达到 `hard_fail_count == 0`、`cleanup_review_count == 0`、`bubble_pass_rate_pct >= 92.0%`、`semantic_split_pct <= 6.0%` 且总览图无明显视觉问题，即验收达标并直接收敛交付，**最多执行 2 轮返工**。
 3. **可用的单气泡微调与自定义补框字段**（写入极小的 `<work_dir>\rework_r1.json` 补丁）：
    - `zh`：精简译文 / 补充或调整 `|` 断句 / 修正误译或补回 `♡`/`♥`
@@ -153,9 +156,9 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
    - `font_scale`: `0.45`–`2.60` / `font_size`: 指定像素字号（整数）
    - `angle`: `-90`–`+90`（顺时针旋转角度，用于斜气泡/斜手机屏）
    - `layout_group`: 同组标签字符串（如 `"g1"`，设 `"none"` 可取消自动成组） / `group_align`: `"auto" | "top" | "keep_y"`
-   - `bbox_override` / `bbox`（新增 `id >= 101` 补框必填） / `use_bbox_only`: `true`（严控在框内不扩泡） / `erase`: `true`（仅新增补框需要消原字时设 `true`）
+   - `bbox_override`（超出原框时同步扩大消字覆盖范围，缩小则仅约束嵌字框不扩消字） / `bbox`（新增 `id >= 101` 补框必填） / `use_bbox_only`: `true`（严控在框内不扩泡） / `erase`: `true`（仅新增补框需要消原字时设 `true`）
    - `offset_xy`: `[dx, dy]` / `stroke`: `"auto" | "white" | "black" | "none"` / `ink_color`: `"auto" | "black" | "white"`
-4. **增量秒级重渲与复检**（中间图尚未清理时绝不重跑 `extract`；若已清理过历史中间图且人工后续指定返工某几页，可先对目标页跑 `extract --pages 066,072` 再渲染）：
+4. **增量秒级重渲与复检**（中间图尚未清理时绝不重跑 `extract`；若已清理过历史中间图且人工后续指定返工某几页，直接跑 `extract --pages 066,072 --refresh-masks-only` 即可无损重建蒙版且**100% 保持既有区域 ID 不漂移**，若需对目标页重新 OCR 则普通 `extract --pages 066,072` 亦会自动合并保留其他页）：
 
 ```powershell
 & "<skill_dir>\manga-loc.cmd" merge-trans -t "<work_dir>\translations.json" -p "<work_dir>\rework_r1.json"

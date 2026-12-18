@@ -399,6 +399,100 @@ def _annotate_tilted_bubbles(bmask: Any, parsed_regs: List[Dict[str, Any]]) -> N
                 reg["_tilted_cc_id"] = cid
 
 
+def _annotate_furigana_and_dots(
+    raw_rgb: Any,
+    bmask: Any,
+    parsed_regs: List[Dict[str, Any]],
+    page_h: int,
+) -> None:
+    """Flag tiny furigana strips and dot-only bubbles prone to MangaOCR hallucinations."""
+    import cv2
+    import numpy as np
+
+    if not parsed_regs:
+        return
+    H, W = raw_rgb.shape[:2]
+    gray = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2GRAY)
+    base_body = max(14.0, page_h * 0.0215)
+
+    n_cc, cc_labels, _, _ = cv2.connectedComponentsWithStats((bmask > 127).astype(np.uint8), connectivity=8)
+    cc_to_indices: Dict[int, List[int]] = {}
+    for idx, reg in enumerate(parsed_regs):
+        if not reg.get("has_bubble"):
+            continue
+        x1, y1, x2, y2 = reg["bbox"]
+        rx1, ry1, rx2, ry2 = max(0, x1), max(0, y1), min(W, x2), min(H, y2)
+        if rx2 <= rx1 or ry2 <= ry1:
+            continue
+        roi = cc_labels[ry1:ry2, rx1:rx2]
+        u, c = np.unique(roi, return_counts=True)
+        cands = [(int(cnt), int(uid)) for uid, cnt in zip(u, c) if uid != 0]
+        if cands:
+            cc_to_indices.setdefault(max(cands)[1], []).append(idx)
+
+    # 1. Tiny narrow furigana strip sitting next to a larger main region in the same bubble
+    for idxs in cc_to_indices.values():
+        if len(idxs) < 2:
+            continue
+        for i in idxs:
+            ri = parsed_regs[i]
+            bx1, by1, bx2, by2 = ri["bbox"]
+            bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+            minor_i = min(bw, bh)
+            if minor_i > max(18.0, base_body * 0.68):
+                continue
+            area_i = bw * bh
+            for j in idxs:
+                if i == j:
+                    continue
+                rj = parsed_regs[j]
+                sx1, sy1, sx2, sy2 = rj["bbox"]
+                sw, sh = max(1, sx2 - sx1), max(1, sy2 - sy1)
+                minor_j = min(sw, sh)
+                if minor_j < minor_i * 1.40 and (sw * sh) < area_i * 2.2:
+                    continue
+                gap_x = max(0, max(bx1 - sx2, sx1 - bx2))
+                gap_y = max(0, max(by1 - sy2, sy1 - by2))
+                ov_y = max(0, min(by2, sy2) - max(by1, sy1)) / float(bh)
+                ov_x = max(0, min(bx2, sx2) - max(bx1, sx1)) / float(bw)
+                max_gap = max(24.0, base_body * 1.15)
+                if (ov_y >= 0.45 and gap_x <= max_gap) or (ov_x >= 0.45 and gap_y <= max_gap):
+                    flags = ri.setdefault("ocr_flags", [])
+                    if "furigana_strip_candidate" not in flags:
+                        flags.append("furigana_strip_candidate")
+                    break
+
+    # 2. Dot-only bubbles (`……`) where MangaOCR hallucinates kana/kanji
+    max_dot_dim = max(10, int(round(base_body * 0.36)))
+    max_dot_area = max(85, int(round(base_body * base_body * 0.10)))
+    for reg in parsed_regs:
+        if not reg.get("has_bubble") or reg.get("bg_type") != "white_bubble":
+            continue
+        jp = str(reg.get("jp", "")).strip()
+        if not re.search(r"[\u3040-\u30FF\u4E00-\u9FFF]", jp):
+            continue
+        x1, y1, x2, y2 = reg["bbox"]
+        rx1, ry1, rx2, ry2 = max(0, x1), max(0, y1), min(W, x2), min(H, y2)
+        if rx2 <= rx1 or ry2 <= ry1:
+            continue
+        dark = (gray[ry1:ry2, rx1:rx2] < 170) & (bmask[ry1:ry2, rx1:rx2] > 127)
+        if not np.any(dark):
+            continue
+        n_d, _, d_st, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+        sig_ccs = []
+        for ci in range(1, n_d):
+            area = int(d_st[ci, cv2.CC_STAT_AREA])
+            if area < 4:
+                continue
+            cw = int(d_st[ci, cv2.CC_STAT_WIDTH])
+            ch = int(d_st[ci, cv2.CC_STAT_HEIGHT])
+            sig_ccs.append((cw, ch, area))
+        if sig_ccs and all(cw <= max_dot_dim and ch <= max_dot_dim and area <= max_dot_area for cw, ch, area in sig_ccs):
+            flags = reg.setdefault("ocr_flags", [])
+            if "visual_dots_only_candidate" not in flags:
+                flags.append("visual_dots_only_candidate")
+
+
 def _is_foreign_english_text(jp: str) -> bool:
     """Detect intentional English/Latin dialogue (even when MangaOCR outputs fullwidth Latin)."""
     norm = unicodedata.normalize("NFKC", jp).strip()
@@ -437,7 +531,7 @@ def _ocr_flags(
     if has_bubble and _is_garbled_bubble_ocr(s):
         flags.append("garbled_ocr_candidate")
     base_body = max(14.0, page_h * 0.0215)
-    if orig_font_px is not None and orig_font_px >= base_body * 1.90:
+    if orig_font_px is not None and orig_font_px >= base_body * 1.60:
         flags.append("large_emphasis_candidate")
     return flags
 
@@ -530,6 +624,24 @@ def cmd_extract(args: argparse.Namespace) -> None:
     if not imgs:
         raise SystemExit(f"No top-level manga images found in {in_dir}")
 
+    refresh_masks_only = bool(getattr(args, "refresh_masks_only", False))
+    ocr_work_path = work_dir / "ocr_work.json"
+    manifest_path = work_dir / "project_manifest.json"
+    existing_manifest: Optional[Dict[str, Any]] = None
+    existing_ocr: Optional[Dict[str, Any]] = None
+    if manifest_path.is_file():
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            existing_manifest = None
+    if ocr_work_path.is_file():
+        try:
+            existing_ocr = json.loads(ocr_work_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            existing_ocr = None
+    if refresh_masks_only and (not existing_manifest or not existing_manifest.get("pages")):
+        raise SystemExit(f"--refresh-masks-only requires an existing {manifest_path}.")
+
     rt = resolve_runtime_config({
         "backend": args.backend,
         "mtu_dir": args.mtu_dir,
@@ -538,13 +650,49 @@ def cmd_extract(args: argparse.Namespace) -> None:
     backend = _get_visual_backend(rt)
     extracted = backend.extract_batch(imgs, work_dir=work_dir, device=rt["device"])
 
-    # Panel-aware reading order + rich metadata + numbered preview sheets
-    ocr_work: Dict[str, Any] = {"pages": {}}
+    if refresh_masks_only and existing_manifest is not None:
+        refreshed_pages: List[str] = []
+        for p in imgs:
+            stem = p.stem
+            ep = extracted[stem]
+            if stem in existing_manifest["pages"]:
+                existing_manifest["pages"][stem]["raw_path"] = str(ep.raw_path)
+                existing_manifest["pages"][stem]["clean_path"] = str(ep.clean_path)
+                existing_manifest["pages"][stem]["mask_path"] = str(ep.mask_path)
+                existing_manifest["pages"][stem]["text_mask_path"] = str(ep.text_mask_path)
+                refreshed_pages.append(stem)
+        existing_manifest["backend"] = backend.name
+        if backend.name == "mtu":
+            existing_manifest["mtu_dir"] = rt["mtu_dir"]
+            existing_manifest["mtu_python"] = rt["mtu_python"]
+        manifest_path.write_text(json.dumps(existing_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        emit_json({
+            "status": "ok",
+            "command": "extract",
+            "mode": "refresh_masks_only",
+            "backend": backend.name,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "page_count": len(refreshed_pages),
+            "pages": refreshed_pages,
+            "project_manifest_json": str(manifest_path),
+            "ocr_work_json": str(ocr_work_path) if ocr_work_path.is_file() else None,
+        })
+        return
+
+    # Incremental `--pages` merge: preserve other pages when re-extracting a subset of the same source_dir
+    preserve_existing = bool(
+        args.pages
+        and existing_manifest
+        and Path(str(existing_manifest.get("source_dir", ""))).resolve() == in_dir
+    )
+    ocr_work: Dict[str, Any] = {
+        "pages": dict(existing_ocr.get("pages", {})) if (preserve_existing and existing_ocr) else {}
+    }
     manifest: Dict[str, Any] = {
         "source_dir": str(in_dir),
         "work_dir": str(work_dir),
         "backend": backend.name,
-        "pages": {},
+        "pages": dict(existing_manifest.get("pages", {})) if (preserve_existing and existing_manifest) else {},
     }
     if backend.name == "mtu":
         manifest["mtu_dir"] = rt["mtu_dir"]
@@ -607,6 +755,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
             parsed_regs.append(reg_entry)
 
         _annotate_tilted_bubbles(bmask, parsed_regs)
+        _annotate_furigana_and_dots(raw_rgb, bmask, parsed_regs, H)
         sorted_regs, panels = sort_regions_reading_order(raw_rgb, parsed_regs)
 
         tilted_cc_to_ids: Dict[int, List[int]] = {}
@@ -671,10 +820,11 @@ def cmd_extract(args: argparse.Namespace) -> None:
             "regions": page_manifest_regs,
         }
 
+    ocr_work["pages"] = {k: ocr_work["pages"][k] for k in sorted(ocr_work["pages"].keys(), key=natural_key)}
+    manifest["pages"] = {k: manifest["pages"][k] for k in sorted(manifest["pages"].keys(), key=natural_key)}
+
     sheet_paths = _build_contact_sheets(preview_items, sheets_dir, prefix="preview_sheet", per_sheet=6, cols=3)
 
-    ocr_work_path = work_dir / "ocr_work.json"
-    manifest_path = work_dir / "project_manifest.json"
     ocr_work_path.write_text(json.dumps(ocr_work, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -886,6 +1036,24 @@ def cmd_validate(args: argparse.Namespace) -> None:
                 errors.append({"page_id": pid, "id": bid, "error": f"invalid_angle: {ti['angle']}"})
         if "bbox_override" in ti and ti["bbox_override"] is not None and not _is_valid_bbox(ti["bbox_override"]):
             errors.append({"page_id": pid, "id": bid, "error": f"invalid_bbox_override: {ti['bbox_override']}"})
+        if "font_size" in ti and ti["font_size"] is not None:
+            try:
+                fs_v = float(ti["font_size"])
+                if not (8.0 <= fs_v <= 300.0):
+                    errors.append({"page_id": pid, "id": bid, "error": f"font_size_out_of_range: {fs_v}"})
+            except Exception:
+                errors.append({"page_id": pid, "id": bid, "error": f"invalid_font_size: {ti['font_size']}"})
+        if "font_scale" in ti and ti["font_scale"] is not None:
+            try:
+                sc_v = float(ti["font_scale"])
+                if not (0.40 <= sc_v <= 3.00):
+                    errors.append({"page_id": pid, "id": bid, "error": f"font_scale_out_of_range: {sc_v}"})
+            except Exception:
+                errors.append({"page_id": pid, "id": bid, "error": f"invalid_font_scale: {ti['font_scale']}"})
+        if "offset_xy" in ti and ti["offset_xy"] is not None:
+            oxy = ti["offset_xy"]
+            if not (isinstance(oxy, (list, tuple)) and len(oxy) == 2 and all(isinstance(v, (int, float)) for v in oxy)):
+                errors.append({"page_id": pid, "id": bid, "error": f"invalid_offset_xy: {oxy}"})
 
         if budget is not None and len(zh_clean) > max(12, int(round(budget * 1.85))):
             warnings.append({
@@ -1079,7 +1247,10 @@ def _cleanup_key(page, config_and_code):
     digest = config_and_code.copy()
     for name in ("raw_path", "clean_path", "mask_path", "text_mask_path"):
         digest.update(hashlib.sha256(Path(page[name]).read_bytes()).digest())
-    geometry = [[r["id"], r["bbox"], r.get("lines"), r.get("has_bubble"), r.get("angle")] for r in page["regions"]]
+    geometry = [
+        [r["id"], r["bbox"], r.get("lines"), r.get("has_bubble"), r.get("angle"), r.get("direction")]
+        for r in page["regions"]
+    ]
     digest.update(json.dumps([page["erase_ids"], geometry], separators=(",", ":")).encode("utf-8"))
     return digest.hexdigest()
 
@@ -1121,11 +1292,46 @@ def cmd_render(args: argparse.Namespace) -> None:
     requests = {}
     for page_id in target_pages:
         pinfo = manifest["pages"][page_id]
-        active, erase_ids, custom_cleanup = _select_render_regions(pinfo["regions"], trans_pages.get(page_id, []))
+        t_list = trans_pages.get(page_id, [])
+        active, erase_ids, custom_cleanup = _select_render_regions(pinfo["regions"], t_list)
         selections[page_id] = active
         manifest_active_cnt = sum(1 for r in active if not r.get("custom"))
         skipped_bubbles += len(pinfo["regions"]) - manifest_active_cnt
-        cleanup_regions = list(pinfo["regions"]) + custom_cleanup
+
+        # Propagate expanding bbox_override, angle, and direction overrides into selective cleanup
+        edits_by_id = {int(it["id"]): it for it in t_list if "id" in it}
+        erase_id_set = set(erase_ids)
+        cleanup_regions = []
+        for mr in pinfo["regions"]:
+            bid = int(mr["id"])
+            ed = edits_by_id.get(bid, {})
+            cr = dict(mr)
+            if ed.get("direction") is not None:
+                cr["direction"] = ed["direction"]
+            if ed.get("angle") is not None:
+                try:
+                    cr["angle"] = float(ed["angle"])
+                except Exception:
+                    pass
+            if bid in erase_id_set and _is_valid_bbox(ed.get("bbox_override")):
+                bb_o = [int(round(float(v))) for v in ed["bbox_override"]]
+                ob = mr["bbox"]
+                expands = (
+                    bb_o[0] < ob[0] - 2
+                    or bb_o[1] < ob[1] - 2
+                    or bb_o[2] > ob[2] + 2
+                    or bb_o[3] > ob[3] + 2
+                )
+                if expands:
+                    cr["bbox"] = [min(ob[0], bb_o[0]), min(ob[1], bb_o[1]), max(ob[2], bb_o[2]), max(ob[3], bb_o[3])]
+                    orig_lines = list(mr.get("lines") or [])
+                    if orig_lines:
+                        quad_o = [[bb_o[0], bb_o[1]], [bb_o[2], bb_o[1]], [bb_o[2], bb_o[3]], [bb_o[0], bb_o[3]]]
+                        cr["lines"] = orig_lines + [quad_o]
+                    else:
+                        cr["lines"] = []
+            cleanup_regions.append(cr)
+        cleanup_regions.extend(custom_cleanup)
         requests[page_id] = dict(pinfo, regions=cleanup_regions, erase_ids=erase_ids)
 
     config_path = work_dir / "extract_config.json"
@@ -1472,8 +1678,19 @@ def cmd_finalize(args: argparse.Namespace) -> None:
     if render_out != work_dir and work_dir.is_dir():
         for jname in ("qa_summary.json", "qa_report.json", "active_gt.json", "layout_meta.json"):
             src_j = render_out / jname
+            dst_j = work_dir / jname
             if src_j.is_file():
-                shutil.copy2(src_j, work_dir / jname)
+                if jname == "qa_summary.json" and dst_j.is_file():
+                    try:
+                        prev_q = json.loads(dst_j.read_text(encoding="utf-8-sig"))
+                        new_q = json.loads(src_j.read_text(encoding="utf-8-sig"))
+                        if "visual_review" in prev_q and "visual_review" not in new_q:
+                            new_q["visual_review"] = prev_q["visual_review"]
+                            dst_j.write_text(json.dumps(new_q, ensure_ascii=False, indent=2), encoding="utf-8")
+                            continue
+                    except Exception:
+                        pass
+                shutil.copy2(src_j, dst_j)
 
     cleaned_bytes = 0
     cleaned_paths: List[str] = []
@@ -1606,6 +1823,11 @@ def main() -> None:
     p1.add_argument("-i", "--input", required=True, help="Raw manga image folder (top-level images only)")
     p1.add_argument("-w", "--work", required=True, help="Isolated working directory")
     p1.add_argument("--pages", nargs="*", default=None, help="Optional page stems to process (comma or space separated)")
+    p1.add_argument(
+        "--refresh-masks-only",
+        action="store_true",
+        help="Re-extract raw_stage/clean/bubble_masks/text_masks for targeted pages while preserving existing manifest regions and IDs",
+    )
     p1.add_argument("--backend", default=None, help="Vision backend override (default: mtu)")
     p1.add_argument("--mtu-dir", default=None, help="Override MTU directory for this run")
     p1.add_argument("--device", default=None, choices=["auto", "cuda", "cpu"], help="Override inference device")

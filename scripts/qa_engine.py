@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import platform
 import re
 import sys
 from pathlib import Path
@@ -151,7 +152,7 @@ def extract_bubble_interior_mask(
                 best_cid = int(u)
 
     if best_cid > 0 and best_ov >= max(20, int((rx2 - rx1) * (ry2 - ry1) * 0.08)):
-        comp = (labels == best_cid).astype(np.uint8) * 255
+        comp = _fill_small_mask_holes((labels == best_cid).astype(np.uint8) * 255)
         bx = int(stats[best_cid, cv2.CC_STAT_LEFT])
         by = int(stats[best_cid, cv2.CC_STAT_TOP])
         bw = int(stats[best_cid, cv2.CC_STAT_WIDTH])
@@ -161,6 +162,111 @@ def extract_bubble_interior_mask(
     m = np.zeros((H, W), dtype=np.uint8)
     m[ry1:ry2, rx1:rx2] = 255
     return m, (rx1, ry1, rx2, ry2)
+
+
+def _fill_small_mask_holes(mask_u8: np.ndarray, max_hole_area: int = 260) -> np.ndarray:
+    """Fill tiny internal segmentation pinholes in a binary mask without touching large art cutouts."""
+    bin_m = (mask_u8 > 0).astype(np.uint8)
+    if not np.any(bin_m):
+        return mask_u8
+    inv = (bin_m == 0).astype(np.uint8)
+    n_h, lbl_h, st_h, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
+    if n_h <= 2:
+        return mask_u8
+    H, W = bin_m.shape
+    border_labels = (
+        set(np.unique(lbl_h[0, :]))
+        | set(np.unique(lbl_h[-1, :]))
+        | set(np.unique(lbl_h[:, 0]))
+        | set(np.unique(lbl_h[:, -1]))
+    )
+    out = mask_u8.copy()
+    fill_val = 255 if int(mask_u8.max()) > 1 else 1
+    for hi in range(1, n_h):
+        if hi in border_labels:
+            continue
+        if int(st_h[hi, cv2.CC_STAT_AREA]) <= max_hole_area:
+            out[lbl_h == hi] = fill_val
+    return out
+
+
+def split_conjoined_bubble_masks(
+    full_bubble_mask: np.ndarray,
+    regions: List[Dict[str, Any]],
+) -> Dict[int, np.ndarray]:
+    """Partition conjoined multi-lobe bubbles cleanly using Rectangle-Distance Voronoi.
+
+    Unlike unweighted point-centroid Voronoi (which slices diagonally through the larger
+    lobe whenever two conjoined bubbles have unequal sizes or L-shaped/diagonal offsets),
+    exact Euclidean distance to each region's `bbox` rectangle:
+      1. Guarantees zero stolen pixels inside any non-overlapping region's `bbox`.
+      2. Aligns the split seam naturally with the geometric neck / step corner between lobes.
+      3. Keeps `use_bbox_only` siblings as obstacles so neighboring lobes never invade them.
+      4. Picks the split sub-component overlapping `bbox` (rather than blind largest-area).
+    """
+    H, W = full_bubble_mask.shape[:2]
+    _, cc_labels, _, _ = cv2.connectedComponentsWithStats(
+        (full_bubble_mask > 127).astype(np.uint8), connectivity=8
+    )
+    comp_to_regs: Dict[int, List[int]] = {}
+    for r_idx, reg in enumerate(regions):
+        if not reg.get("has_bubble", True):
+            continue
+        bb = reg.get("bbox_override") or reg["bbox"]
+        rx1, ry1 = max(0, int(bb[0])), max(0, int(bb[1]))
+        rx2, ry2 = min(W, int(bb[2])), min(H, int(bb[3]))
+        roi = cc_labels[ry1:ry2, rx1:rx2]
+        if roi.size == 0:
+            continue
+        u, c = np.unique(roi, return_counts=True)
+        cids = [(int(cnt), int(uid)) for uid, cnt in zip(u, c) if uid != 0]
+        if cids:
+            comp_to_regs.setdefault(max(cids)[1], []).append(r_idx)
+
+    split_masks: Dict[int, np.ndarray] = {}
+    for cid, r_indices in comp_to_regs.items():
+        if len(r_indices) < 2:
+            continue
+        comp_u8 = _fill_small_mask_holes((cc_labels == cid).astype(np.uint8) * 255)
+        ys_c, xs_c = np.nonzero(comp_u8 > 127)
+        if xs_c.size == 0:
+            continue
+        xs_f = xs_c.astype(np.float32)
+        ys_f = ys_c.astype(np.float32)
+
+        dists = []
+        for ri in r_indices:
+            bb = regions[ri].get("bbox_override") or regions[ri]["bbox"]
+            x1, y1, x2, y2 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            dx = np.maximum(0.0, np.maximum(x1 - xs_f, xs_f - x2))
+            dy = np.maximum(0.0, np.maximum(y1 - ys_f, ys_f - y2))
+            cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+            hw, hh = max(1.0, 0.5 * (x2 - x1)), max(1.0, 0.5 * (y2 - y1))
+            # Scale-invariant normalized tie-breaker when bboxes overlap or pixels are equidistant
+            tie = 1e-4 * (((xs_f - cx) / hw) ** 2 + ((ys_f - cy) / hh) ** 2)
+            dists.append(dx * dx + dy * dy + tie)
+
+        owners = np.argmin(np.stack(dists, axis=0), axis=0)
+        for local_i, ri in enumerate(r_indices):
+            if regions[ri].get("use_bbox_only", False):
+                # Keep `use_bbox_only` region as an obstacle for its siblings, without overriding its own bbox mode
+                continue
+            m = np.zeros((H, W), dtype=np.uint8)
+            sel = owners == local_i
+            if np.any(sel):
+                m[ys_c[sel], xs_c[sel]] = 255
+                nl2, l2, st2, _ = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8), connectivity=8)
+                if nl2 > 2:
+                    bb = regions[ri].get("bbox_override") or regions[ri]["bbox"]
+                    bx1, by1 = max(0, int(bb[0])), max(0, int(bb[1]))
+                    bx2, by2 = min(W, int(bb[2])), min(H, int(bb[3]))
+                    roi_l2 = l2[by1:by2, bx1:bx2]
+                    u2, c2 = np.unique(roi_l2, return_counts=True)
+                    ov2 = [(int(cnt), int(uid)) for uid, cnt in zip(u2, c2) if uid != 0]
+                    best_sub = max(ov2)[1] if ov2 else (1 + int(np.argmax(st2[1:, cv2.CC_STAT_AREA])))
+                    m = (l2 == best_sub).astype(np.uint8) * 255
+                split_masks[ri] = m
+    return split_masks
 
 
 def _filter_dark_obstacles(dark_mask: np.ndarray, min_area: int = 18) -> np.ndarray:
@@ -311,8 +417,30 @@ def evaluate_region(
 
     # Detect existing dark artwork/print obstacles inside bright bubbles (e.g. retained '150万')
     dark_obs_local = np.zeros((win_h, win_w), dtype=bool)
+    residual_ink_px = 0
     if is_bubble and not use_bbox_only and bg_med > 205.0:
         dark_obs_local = _filter_dark_obstacles(safe_local & (cln_gray < 140.0), min_area=max(18, int(min_dim * 0.12)))
+        if bg_med > 220.0:
+            border_ring = bmask_local & (~safe_local)
+            res_raw = bmask_local & (~excluded_local) & (~other_bubbles) & (cln_gray < 140.0)
+            if np.any(res_raw):
+                nr, r_lbl, r_st, _ = cv2.connectedComponentsWithStats(res_raw.astype(np.uint8), connectivity=8)
+                for ri in range(1, nr):
+                    r_area = int(r_st[ri, cv2.CC_STAT_AREA])
+                    if r_area < 12:
+                        continue
+                    rx, ry, rw_c, rh_c = (
+                        int(r_st[ri, cv2.CC_STAT_LEFT]),
+                        int(r_st[ri, cv2.CC_STAT_TOP]),
+                        int(r_st[ri, cv2.CC_STAT_WIDTH]),
+                        int(r_st[ri, cv2.CC_STAT_HEIGHT]),
+                    )
+                    comp = r_lbl[ry:ry + rh_c, rx:rx + rw_c] == ri
+                    if np.any(comp & border_ring[ry:ry + rh_c, rx:rx + rw_c]):
+                        continue
+                    uncov = int(np.sum(comp & (~ink_local[ry:ry + rh_c, rx:rx + rw_c])))
+                    if uncov >= 12:
+                        residual_ink_px += uncov
 
     # Compute optical center on obstacle-carved interior when a bright bubble contains large retained art
     bmask_for_center = bmask_local
@@ -336,7 +464,22 @@ def evaluate_region(
     dist_map = cv2.distanceTransform(np.pad(bmask_u8, 1, mode="constant", constant_values=0), cv2.DIST_L2, 5)[
         1:-1, 1:-1
     ].astype(np.float64)
-    weights = np.maximum(dist_map, 0.0) ** 2
+    is_split_lobe = (custom_mask is not None) and np.any(custom_mask > 127) and (not use_bbox_only)
+    if is_split_lobe:
+        full_local_u8 = (full_bubble_mask[sy1:sy2, sx1:sx2] > 127).astype(np.uint8)
+        full_local_u8 = _fill_small_mask_holes(full_local_u8)
+        if np.sum(dark_obs_local) >= 80:
+            obs_pad = max(4, min(14, int(round(min_dim * 0.03))))
+            obs_ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * obs_pad + 1, 2 * obs_pad + 1))
+            obs_dil = cv2.dilate(dark_obs_local.astype(np.uint8), obs_ker) > 0
+            full_local_u8 = (full_local_u8 > 0) & (~obs_dil)
+            full_local_u8 = full_local_u8.astype(np.uint8)
+        dist_real = cv2.distanceTransform(
+            np.pad(full_local_u8, 1, mode="constant", constant_values=0), cv2.DIST_L2, 5
+        )[1:-1, 1:-1].astype(np.float64)
+        weights = np.maximum(dist_map, 0.0) * np.maximum(dist_real, 0.0) * bmask_u8
+    else:
+        weights = np.maximum(dist_map, 0.0) ** 2
     w_sum = float(np.sum(weights))
     ys_all, xs_all = np.indices(bmask_local.shape, dtype=np.float64)
     if np.isfinite(w_sum) and w_sum > 1e-6:
@@ -492,6 +635,12 @@ def evaluate_region(
 
     dir_ok = used_dir == gt_dir
     font_ratio = est_font_size / max(1.0, float(page_h))
+    orig_font_px = gt_region.get("orig_font_px")
+    orig_font_ratio = (
+        round(float(orig_font_px) / max(14.0, float(page_h) * 0.0215), 2)
+        if orig_font_px is not None and float(orig_font_px) > 0
+        else None
+    )
 
     hard_fails = []
     if ink_px < 15:
@@ -537,6 +686,9 @@ def evaluate_region(
         "punct_shaped": punct_shaped,
         "font_size": round(est_font_size, 1),
         "font_ratio": round(font_ratio, 5),
+        "orig_font_px": round(float(orig_font_px), 1) if orig_font_px is not None else None,
+        "orig_font_ratio": orig_font_ratio,
+        "residual_ink_px": residual_ink_px,
         "contrast_delta": round(contrast_delta, 1),
         "halo_penalty": round(halo_penalty, 3),
         "lines": lines,
@@ -599,49 +751,9 @@ def score_system(
         except Exception:
             panels = []
 
-        # Match BubbleFit-CJK Voronoi split for conjoined/double bubbles sharing 1 MangaLens component!
-        split_masks: Dict[int, np.ndarray] = {}
+        # Match BubbleFit-CJK Rectangle-Distance Voronoi split for conjoined/double bubbles
         page_regions = page_info["regions"]
-        _, cc_labels, _, _ = cv2.connectedComponentsWithStats((bmask > 127).astype(np.uint8), connectivity=8)
-        comp_to_regs: Dict[int, List[int]] = {}
-        for r_idx, reg in enumerate(page_regions):
-            if not reg.get("has_bubble", True) or reg.get("use_bbox_only", False):
-                continue
-            bb = reg.get("bbox_override") or reg["bbox"]
-            rx1, ry1 = max(0, int(bb[0])), max(0, int(bb[1]))
-            rx2, ry2 = min(page_w, int(bb[2])), min(page_h, int(bb[3]))
-            roi = cc_labels[ry1:ry2, rx1:rx2]
-            if roi.size == 0:
-                continue
-            u, c = np.unique(roi, return_counts=True)
-            cids = [(int(cnt), int(uid)) for uid, cnt in zip(u, c) if uid != 0]
-            if cids:
-                comp_to_regs.setdefault(max(cids)[1], []).append(r_idx)
-        for cid, r_indices in comp_to_regs.items():
-            if len(r_indices) < 2:
-                continue
-            ys_c, xs_c = np.nonzero(cc_labels == cid)
-            if xs_c.size == 0:
-                continue
-            centers = []
-            for ri in r_indices:
-                bb = page_regions[ri].get("bbox_override") or page_regions[ri]["bbox"]
-                centers.append((0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])))
-            dists = np.stack(
-                [(xs_c.astype(np.float32) - cx) ** 2 + (ys_c.astype(np.float32) - cy) ** 2 for cx, cy in centers],
-                axis=0,
-            )
-            owners = np.argmin(dists, axis=0)
-            for local_i, ri in enumerate(r_indices):
-                m = np.zeros((page_h, page_w), dtype=np.uint8)
-                sel = owners == local_i
-                if np.any(sel):
-                    m[ys_c[sel], xs_c[sel]] = 255
-                    nl2, l2, st2, _ = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8), connectivity=8)
-                    if nl2 > 2:
-                        best_sub = 1 + int(np.argmax(st2[1:, cv2.CC_STAT_AREA]))
-                        m = (l2 == best_sub).astype(np.uint8) * 255
-                    split_masks[ri] = m
+        split_masks = split_conjoined_bubble_masks(bmask, page_regions)
 
         page_meta = layout_meta.get(page_id, {})
         all_eff_boxes: List[List[int]] = []
@@ -689,7 +801,18 @@ def score_system(
             res["page_id"] = page_id
             page_regs.append(res)
             all_regions.append(res)
-            if reg.get("style", "dialogue") == "dialogue" and res["font_size"] > 0:
+            orig_px_r = reg.get("orig_font_px")
+            base_body_h = max(14.0, float(page_h) * 0.0215)
+            is_emph_r = (orig_px_r is not None) and (float(orig_px_r) >= base_body_h * 1.55)
+            has_manual_sz = (reg.get("font_size") is not None) or (
+                abs(float(reg.get("font_scale", 1.0) or 1.0) - 1.0) > 1e-3
+            )
+            if (
+                reg.get("style", "dialogue") == "dialogue"
+                and res["font_size"] > 0
+                and not is_emph_r
+                and not has_manual_sz
+            ):
                 dlg_sizes.append(res["font_size"])
 
         # Pairwise sibling rendered-text overlap check (e.g. overlapping phone article paragraphs)
@@ -942,6 +1065,24 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
             if r["orphan_char_col"]:
                 reasons.append("orphan_char_col")
                 hints.append("末列仅剩1个孤立字，建议增删1字或加 '|' 平衡列长")
+            res_ink = int(r.get("residual_ink_px", 0) or 0)
+            if (
+                r["has_bubble"]
+                and res_ink >= 24
+                and "text_occludes_artwork" not in reasons
+                and "mild_occlusion" not in reasons
+            ):
+                reasons.append("residual_bubble_ink")
+                hints.append(f"白气泡内存在未消暗色元素({res_ink}px)：请复核是否为残留假名/省略号（若是请用 bbox_override 扩大消字范围，若为汗滴/表情画则忽略）")
+            vis_zh_len = len(re.sub(r"[\s|｜]+", "", str(r.get("zh", ""))))
+            if r["has_bubble"] and r["fill_ratio"] < 0.14 and 1 <= vis_zh_len <= 5:
+                reasons.append("underfilled_bubble")
+                hints.append(f"气泡填充率偏低({r['fill_ratio']*100:.1f}%)：可核对原图字号，必要时调大 font_scale/font_size 或切 shout")
+            ofr = r.get("orig_font_ratio")
+            opx = r.get("orig_font_px")
+            if ofr is not None and opx is not None and ofr >= 1.60 and r["font_size"] < opx * 0.52 and r["fill_ratio"] < 0.35:
+                reasons.append("size_mismatch_with_raw")
+                hints.append(f"渲染字号({r['font_size']}px)远小于原稿字号({opx}px)：建议核对是否应改用 shout/title 或增大 font_scale")
 
             if reasons:
                 is_hard = len(r["hard_fails"]) > 0
@@ -953,7 +1094,7 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
                     + max(0.0, off - 0.12) * 150.0
                     + r["semantic_splits"] * 15.0
                 )
-                issues.append({
+                issue_obj: Dict[str, Any] = {
                     "page_id": page_id,
                     "id": r["region_id"],
                     "severity": severity,
@@ -964,6 +1105,7 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
                     "zh": r.get("zh", ""),
                     "rendered_lines": r.get("lines") or [],
                     "font_size": r["font_size"],
+                    "fill_ratio": r["fill_ratio"],
                     "overflow_pct": round(ov * 100.0, 2),
                     "occlusion_pct": round(occ * 100.0, 2),
                     "overlap_with": r.get("overlap_with") or [],
@@ -972,7 +1114,12 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
                     "bbox": r.get("bbox"),
                     "suggested_fix": "；".join(hints) if hints else "检查渲染效果",
                     "_rank": round(rank, 2),
-                })
+                }
+                if opx is not None:
+                    issue_obj["orig_font_px"] = opx
+                if res_ink > 0:
+                    issue_obj["residual_ink_px"] = res_ink
+                issues.append(issue_obj)
 
         if p_all_pass:
             zero_touch_pages += 1
@@ -1006,11 +1153,24 @@ def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _load_label_font(size: int) -> ImageFont.FreeTypeFont:
-    for p in (
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-    ):
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        candidates = (
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+        )
+    elif sys_name == "darwin":
+        candidates = (
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Helvetica.ttc",
+        )
+    else:
+        candidates = (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        )
+    for p in candidates:
         if Path(p).exists():
             try:
                 return ImageFont.truetype(p, size)

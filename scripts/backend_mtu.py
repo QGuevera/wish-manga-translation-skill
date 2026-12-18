@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional
 
 from backend_base import ExtractedPageData, VisualBackend
@@ -302,10 +303,7 @@ class MTUVisionBackend(VisualBackend):
         for d in (raw_stage, mtu_out, clean_dir, mask_dir, text_mask_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        # Clean stale staged files so MTU only processes the requested images
-        for old in raw_stage.iterdir():
-            if old.is_file():
-                old.unlink()
+        # Preserve existing raw_stage files from prior runs (important for incremental `extract --pages`)
         for p in imgs:
             shutil.copy2(p, raw_stage / p.name)
             (text_mask_dir / f"{p.stem}.png").unlink(missing_ok=True)
@@ -323,140 +321,145 @@ class MTUVisionBackend(VisualBackend):
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-        # Step 1: MangaLens bubble segmentation in isolated MTU subprocess (clean GPU memory release)
-        ml_proc = subprocess.run(
-            [
+        with TemporaryDirectory(prefix="mtu_batch_", dir=work_dir) as batch_tmp:
+            batch_stage = Path(batch_tmp)
+            for p in imgs:
+                shutil.copy2(raw_stage / p.name, batch_stage / p.name)
+
+            # Step 1: MangaLens bubble segmentation in isolated MTU subprocess (clean GPU memory release)
+            ml_proc = subprocess.run(
+                [
+                    str(self.mtu_python),
+                    "-c",
+                    _MANGALENS_SUBPROCESS_SCRIPT,
+                    str(batch_stage),
+                    str(mask_dir),
+                    json.dumps([p.name for p in imgs], ensure_ascii=False),
+                ],
+                cwd=str(self.mtu_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            (work_dir / "mangalens_extract.log").write_text(
+                f"EXIT={ml_proc.returncode}\n--- STDOUT ---\n{ml_proc.stdout}\n--- STDERR ---\n{ml_proc.stderr}",
+                encoding="utf-8",
+            )
+            if ml_proc.returncode != 0:
+                raise SystemExit(
+                    f"MangaLens bubble segmentation failed (exit {ml_proc.returncode}). "
+                    f"See {work_dir / 'mangalens_extract.log'}"
+                )
+
+            # Step 2: MTU detection + MangaOCR + raw text mask capture (subprocess)
+            # P0 + P1 VRAM optimization:
+            # - Disable duplicate MangaLens loading inside MTU (Step 1 already produced bubble_masks).
+            # - Skip full-page LaMa Large during extract (`inpainter: "original"`); all selective
+            #   cleanup runs on-demand per-region during `render` using flat-fill + bf16 local-crop LaMa.
+            cfg = self._load_base_mtu_config()
+            cfg.setdefault("translator", {})["translator"] = "original"
+            cfg["translator"]["target_lang"] = "CHS"
+            cfg.setdefault("render", {})["renderer"] = "none"
+            cfg["render"]["layout_mode"] = "smart_scaling"
+            cfg["render"]["center_text_in_bubble"] = False
+            cfg.setdefault("detector", {})["use_yolo_obb"] = True
+            cfg.setdefault("ocr", {})["ocr"] = "mocr"
+            cfg["ocr"]["use_model_bubble_filter"] = False
+            cfg["ocr"]["use_model_bubble_repair_intersection"] = False
+            cfg["ocr"]["limit_mask_dilation_to_bubble_mask"] = False
+            cfg.setdefault("inpainter", {})["inpainter"] = "lama_large"
+            cfg["inpainter"]["inpainting_size"] = 1024
+            cfg["inpainter"]["inpainting_precision"] = "bf16" if use_gpu else "fp32"
+            cfg["inpainter"]["per_block_inpainting"] = True
+            cfg["inpainter"]["solid_fill_pure_bubbles"] = False
+            cfg.setdefault("cli", {})["use_gpu"] = use_gpu
+            cfg["cli"]["batch_size"] = 1
+            cfg["cli"]["overwrite"] = True
+            cfg["cli"]["save_text"] = True
+            cfg["cli"]["load_text"] = False
+            cfg["cli"]["export_editable_psd"] = False
+            cfg["cli"]["format"] = "png"
+
+            # `extract_config.json` is consumed later by `render` selective cleanup (uses lama_large + bf16).
+            cfg_path = work_dir / "extract_config.json"
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # `capture_config.json` lives strictly inside batch_tmp so it auto-cleans after extract.
+            capture_cfg = copy.deepcopy(cfg)
+            capture_cfg["inpainter"]["inpainter"] = "original"
+            capture_cfg_path = batch_stage / "capture_config.json"
+            capture_cfg_path.write_text(json.dumps(capture_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            mtu_cmd = [
                 str(self.mtu_python),
-                "-c",
-                _MANGALENS_SUBPROCESS_SCRIPT,
-                str(raw_stage),
-                str(mask_dir),
-                json.dumps([p.name for p in imgs], ensure_ascii=False),
-            ],
-            cwd=str(self.mtu_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        (work_dir / "mangalens_extract.log").write_text(
-            f"EXIT={ml_proc.returncode}\n--- STDOUT ---\n{ml_proc.stdout}\n--- STDERR ---\n{ml_proc.stderr}",
-            encoding="utf-8",
-        )
-        if ml_proc.returncode != 0:
-            raise SystemExit(
-                f"MangaLens bubble segmentation failed (exit {ml_proc.returncode}). "
-                f"See {work_dir / 'mangalens_extract.log'}"
+                str(Path(__file__).with_name("mtu_cleanup_worker.py")),
+                "capture",
+                str(text_mask_dir),
+                "local",
+                "-i",
+                str(batch_stage),
+                "-o",
+                str(mtu_out),
+                "--config",
+                str(capture_cfg_path),
+                "--overwrite",
+            ]
+            if use_gpu:
+                mtu_cmd.append("--use-gpu")
+
+            proc = subprocess.run(
+                mtu_cmd,
+                cwd=str(self.mtu_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
             )
-
-        # Step 2: MTU detection + MangaOCR + raw text mask capture (subprocess)
-        # P0 + P1 VRAM optimization:
-        # - Disable duplicate MangaLens loading inside MTU (Step 1 already produced bubble_masks).
-        # - Skip full-page LaMa Large during extract (`inpainter: "original"`); all selective
-        #   cleanup runs on-demand per-region during `render` using flat-fill + bf16 local-crop LaMa.
-        cfg = self._load_base_mtu_config()
-        cfg.setdefault("translator", {})["translator"] = "original"
-        cfg["translator"]["target_lang"] = "CHS"
-        cfg.setdefault("render", {})["renderer"] = "none"
-        cfg["render"]["layout_mode"] = "smart_scaling"
-        cfg["render"]["center_text_in_bubble"] = False
-        cfg.setdefault("detector", {})["use_yolo_obb"] = True
-        cfg.setdefault("ocr", {})["ocr"] = "mocr"
-        cfg["ocr"]["use_model_bubble_filter"] = False
-        cfg["ocr"]["use_model_bubble_repair_intersection"] = False
-        cfg["ocr"]["limit_mask_dilation_to_bubble_mask"] = False
-        cfg.setdefault("inpainter", {})["inpainter"] = "lama_large"
-        cfg["inpainter"]["inpainting_size"] = 1024
-        cfg["inpainter"]["inpainting_precision"] = "bf16" if use_gpu else "fp32"
-        cfg["inpainter"]["per_block_inpainting"] = True
-        cfg["inpainter"]["solid_fill_pure_bubbles"] = False
-        cfg.setdefault("cli", {})["use_gpu"] = use_gpu
-        cfg["cli"]["batch_size"] = 1
-        cfg["cli"]["overwrite"] = True
-        cfg["cli"]["save_text"] = True
-        cfg["cli"]["load_text"] = False
-        cfg["cli"]["export_editable_psd"] = False
-        cfg["cli"]["format"] = "png"
-
-        # `extract_config.json` is consumed later by `render` selective cleanup (uses lama_large + bf16).
-        cfg_path = work_dir / "extract_config.json"
-        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        # `capture_config.json` is used only for Step 2 extract so LaMa Large is never loaded here.
-        capture_cfg = copy.deepcopy(cfg)
-        capture_cfg["inpainter"]["inpainter"] = "original"
-        capture_cfg_path = work_dir / "capture_config.json"
-        capture_cfg_path.write_text(json.dumps(capture_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        mtu_cmd = [
-            str(self.mtu_python),
-            str(Path(__file__).with_name("mtu_cleanup_worker.py")),
-            "capture",
-            str(text_mask_dir),
-            "local",
-            "-i",
-            str(raw_stage),
-            "-o",
-            str(mtu_out),
-            "--config",
-            str(capture_cfg_path),
-            "--overwrite",
-        ]
-        if use_gpu:
-            mtu_cmd.append("--use-gpu")
-
-        proc = subprocess.run(
-            mtu_cmd,
-            cwd=str(self.mtu_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        (work_dir / "mtu_extract.log").write_text(
-            f"EXIT={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n--- STDERR ---\n{proc.stderr}",
-            encoding="utf-8",
-        )
-        if proc.returncode != 0:
-            raise SystemExit(f"MTU extraction failed (exit {proc.returncode}). See {work_dir / 'mtu_extract.log'}")
-
-        # Step 3: Collect masks, raw OCR regions, and clean baseline placeholder
-        from PIL import Image
-
-        json_dir = raw_stage / "manga_translator_work" / "json"
-        extracted: Dict[str, ExtractedPageData] = {}
-        for p in imgs:
-            stem = p.stem
-            raw_staged = raw_stage / p.name
-            clean_dst = clean_dir / f"{stem}.png"
-            if raw_staged.suffix.lower() == ".png":
-                shutil.copy2(raw_staged, clean_dst)
-            else:
-                Image.open(raw_staged).convert("RGB").save(clean_dst)
-
-            jf = json_dir / f"{stem}_translations.json"
-            raw_regs: List[Dict[str, Any]] = []
-            if jf.exists():
-                data = json.loads(jf.read_text(encoding="utf-8-sig"))
-                val = next(iter(data.values()))
-                raw_regs = val.get("regions", []) if isinstance(val, dict) else val
-
-            text_mask = text_mask_dir / f"{stem}.png"
-            if not text_mask.is_file():
-                if raw_regs:
-                    raise SystemExit(f"MTU produced OCR without a detector mask for {stem}. See {work_dir / 'mtu_extract.log'}")
-                with Image.open(raw_staged) as source:
-                    Image.new("L", source.size).save(text_mask)
-            extracted[stem] = ExtractedPageData(
-                stem=stem,
-                raw_path=raw_staged,
-                clean_path=clean_dst,
-                mask_path=mask_dir / f"{stem}_bubbles.png",
-                raw_regions=raw_regs,
-                text_mask_path=text_mask,
+            (work_dir / "mtu_extract.log").write_text(
+                f"EXIT={proc.returncode}\n--- STDOUT ---\n{proc.stdout}\n--- STDERR ---\n{proc.stderr}",
+                encoding="utf-8",
             )
+            if proc.returncode != 0:
+                raise SystemExit(f"MTU extraction failed (exit {proc.returncode}). See {work_dir / 'mtu_extract.log'}")
+
+            # Step 3: Collect masks, raw OCR regions, and clean baseline placeholder
+            from PIL import Image
+
+            json_dir = batch_stage / "manga_translator_work" / "json"
+            extracted: Dict[str, ExtractedPageData] = {}
+            for p in imgs:
+                stem = p.stem
+                raw_staged = raw_stage / p.name
+                clean_dst = clean_dir / f"{stem}.png"
+                if raw_staged.suffix.lower() == ".png":
+                    shutil.copy2(raw_staged, clean_dst)
+                else:
+                    Image.open(raw_staged).convert("RGB").save(clean_dst)
+
+                jf = json_dir / f"{stem}_translations.json"
+                raw_regs: List[Dict[str, Any]] = []
+                if jf.exists():
+                    data = json.loads(jf.read_text(encoding="utf-8-sig"))
+                    val = next(iter(data.values()))
+                    raw_regs = val.get("regions", []) if isinstance(val, dict) else val
+
+                text_mask = text_mask_dir / f"{stem}.png"
+                if not text_mask.is_file():
+                    if raw_regs:
+                        raise SystemExit(f"MTU produced OCR without a detector mask for {stem}. See {work_dir / 'mtu_extract.log'}")
+                    with Image.open(raw_staged) as source:
+                        Image.new("L", source.size).save(text_mask)
+                extracted[stem] = ExtractedPageData(
+                    stem=stem,
+                    raw_path=raw_staged,
+                    clean_path=clean_dst,
+                    mask_path=mask_dir / f"{stem}_bubbles.png",
+                    raw_regions=raw_regs,
+                    text_mask_path=text_mask,
+                )
         return extracted
 
     def repair_batch(self, pages: Dict[str, Any], config_path: Path, result_dir: Path,

@@ -19,7 +19,12 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from qa_engine import extract_bubble_interior_mask, get_cjk_word_spans
+from qa_engine import (
+    _fill_small_mask_holes,
+    extract_bubble_interior_mask,
+    get_cjk_word_spans,
+    split_conjoined_bubble_masks,
+)
 
 # Punctuation & Kinsoku sets
 FORBIDDEN_START = set("、。，．！？：；）》】」』〕〉〗〙〛］｝’”ゝゞ々ー～…—")
@@ -486,15 +491,39 @@ def compute_bubble_geometry(
         opt_cy = gt_cy - by1
         sx1, sy1, sx2, sy2 = 0, 0, bw, bh
     else:
+        crop = _fill_small_mask_holes(crop)
         pad = max(4, min(24, int(round(min_dim * (0.065 if recovered_container else 0.085)))))
-        ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
-        safe = cv2.erode(crop, ker)
-        if np.sum(safe) < max(80, int(np.sum(crop) * 0.18)):
-            pad = max(3, int(round(min_dim * 0.04)))
+        is_split_lobe = (custom_mask is not None) and np.any(custom_mask > 127) and (not use_bbox_only)
+        dt_real: Optional[np.ndarray] = None
+        if is_split_lobe:
+            # Differentiate real black bubble walls (full `pad`) from open internal split seams (`seam_pad`)
+            seam_pad = max(4, min(9, pad // 2))
+            mg = pad + 4
+            fx1, fy1 = max(0, bx1 - mg), max(0, by1 - mg)
+            fx2, fy2 = min(W_img, bx2 + mg), min(H_img, by2 + mg)
+            f_sub = _fill_small_mask_holes((full_bubble_mask[fy1:fy2, fx1:fx2] > 127).astype(np.uint8))
+            dt_real_full = cv2.distanceTransform(
+                np.pad(f_sub, 1, mode="constant", constant_values=0), cv2.DIST_L2, 5
+            )[1:-1, 1:-1].astype(np.float64)
+            dt_real = dt_real_full[(by1 - fy1):(by2 - fy1), (bx1 - fx1):(bx2 - fx1)]
+            dt_lobe_init = cv2.distanceTransform(
+                np.pad(crop, 1, mode="constant", constant_values=0), cv2.DIST_L2, 5
+            )[1:-1, 1:-1].astype(np.float64)
+            safe = ((crop > 0) & (dt_real >= pad) & (dt_lobe_init >= seam_pad)).astype(np.uint8)
+            if np.sum(safe) < max(80, int(np.sum(crop) * 0.18)):
+                pad2 = max(3, int(round(min_dim * 0.04)))
+                safe = ((crop > 0) & (dt_real >= pad2) & (dt_lobe_init >= min(seam_pad, pad2))).astype(np.uint8)
+            if np.sum(safe) < 40:
+                safe = crop
+        else:
             ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
             safe = cv2.erode(crop, ker)
-        if np.sum(safe) < 40:
-            safe = crop
+            if np.sum(safe) < max(80, int(np.sum(crop) * 0.18)):
+                pad = max(3, int(round(min_dim * 0.04)))
+                ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+                safe = cv2.erode(crop, ker)
+            if np.sum(safe) < 40:
+                safe = crop
 
         if clean_rgb is not None:
             crop, safe, carved_obstacle = _carve_bright_bubble_obstacles(
@@ -503,7 +532,11 @@ def compute_bubble_geometry(
 
         padded = np.pad(crop, 1, mode="constant", constant_values=0)
         dist_map = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1].astype(np.float64)
-        weights = np.maximum(dist_map, 0.0) ** 2
+        if dt_real is not None and not carved_obstacle:
+            # Halve artificial wall-repulsion along open internal split seams while keeping quadratic real-wall repulsion
+            weights = np.maximum(dist_map, 0.0) * np.maximum(dt_real, 0.0) * crop
+        else:
+            weights = np.maximum(dist_map, 0.0) ** 2
         w_sum = float(np.sum(weights))
         ys, xs = np.indices(crop.shape, dtype=np.float64)
         if np.isfinite(w_sum) and w_sum > 1e-6:
@@ -732,18 +765,10 @@ def plan_vertical_layout(
     total_cells = sum(t.cells for t in tokens)
     ideal_k = max(1, min(max_k, round(math.sqrt(total_cells * max(0.35, safe_w / max(1.0, safe_h))))))
 
-    for k in range(1, max_k + 1):
-        block_w = k * cell + (k - 1) * cell * col_gap_ratio
-        x_start_left = cx - block_w / 2.0
-        if x_start_left < sx1:
-            x_start_left = float(sx1)
-        if x_start_left + block_w > sx2:
-            x_start_left = float(sx2) - block_w
-        if x_start_left < sx1 - 0.5:
-            continue
-
+    def _eval_k_at_x(k: int, block_w: float, x_start_left: float) -> Optional[Dict[str, Any]]:
+        if x_start_left < sx1 - 0.5 or x_start_left + block_w > sx2 + 0.5:
+            return None
         col_xs, col_chords, col_caps = [], [], []
-        valid_k = True
         for ci in range(k):
             col_right = x_start_left + block_w - ci * col_step
             col_left = col_right - cell
@@ -751,20 +776,17 @@ def plan_vertical_layout(
             avail_h = bot_y - top_y
             cap_cells = (avail_h + cell * char_gap_ratio) / char_step
             if cap_cells < 1.0:
-                valid_k = False
-                break
+                return None
             col_xs.append(0.5 * (col_left + col_right))
             col_chords.append((top_y, bot_y))
             col_caps.append(cap_cells)
 
-        if not valid_k:
-            continue
         if k >= 2 and min(col_caps) < max(col_caps) * 0.48 and total_cells >= 5:
-            continue
+            return None
 
         res = dp_balance_vertical(tokens, penalties, col_caps)
         if res is None:
-            continue
+            return None
         dp_cost, cols = res
 
         col_heights = [sum(t.cells for t in c) * char_step - cell * char_gap_ratio for c in cols]
@@ -782,26 +804,52 @@ def plan_vertical_layout(
         ink_drift_norm = math.hypot(blk_cx - cx, ink_cy - cy) / min_safe
         align_pen = (align_l1 / max(1.0, cell)) * 90.0 + (align_spread / max(1.0, cell)) * 120.0
         total_cost = dp_cost + aspect_pen + drift_pen + align_pen
+        return {
+            "font_size": font_size,
+            "direction": "v",
+            "cols": cols,
+            "col_xs": col_xs,
+            "col_ys": col_ys,
+            "cell": cell,
+            "char_step": char_step,
+            "block_w": block_w,
+            "block_h": actual_max_y - actual_min_y,
+            "cost": total_cost,
+            "dp_cost": dp_cost,
+            "align_l1": align_l1,
+            "align_spread": align_spread,
+            "displaced_cols": n_disp,
+            "ink_drift_norm": ink_drift_norm,
+            "_blk_cy": blk_cy,
+        }
 
-        if total_cost < best_total_cost:
-            best_total_cost = total_cost
-            best_plan = {
-                "font_size": font_size,
-                "direction": "v",
-                "cols": cols,
-                "col_xs": col_xs,
-                "col_ys": col_ys,
-                "cell": cell,
-                "char_step": char_step,
-                "block_w": block_w,
-                "block_h": actual_max_y - actual_min_y,
-                "cost": total_cost,
-                "dp_cost": dp_cost,
-                "align_l1": align_l1,
-                "align_spread": align_spread,
-                "displaced_cols": n_disp,
-                "ink_drift_norm": ink_drift_norm,
-            }
+    for k in range(1, max_k + 1):
+        block_w = k * cell + (k - 1) * cell * col_gap_ratio
+        x_base = max(float(sx1), min(float(sx2) - block_w, cx - block_w / 2.0))
+        if x_base < sx1 - 0.5:
+            continue
+
+        base_cand = _eval_k_at_x(k, block_w, x_base)
+        cands = [base_cand] if base_cand is not None else []
+        # If an outer column brushed a concave conjoined cusp or slanted wall and shoved the block
+        # vertically off-center, probe modest horizontal shifts around `cx` to dodge the cusp.
+        if k >= 2 and (base_cand is None or abs(base_cand["_blk_cy"] - cy) > 0.45 * cell):
+            tried_x = {round(x_base, 2)}
+            for frac in (-0.35, 0.35, -0.65, 0.65):
+                x_try = max(float(sx1), min(float(sx2) - block_w, cx - block_w / 2.0 + frac * cell))
+                xk = round(x_try, 2)
+                if xk in tried_x:
+                    continue
+                tried_x.add(xk)
+                c_try = _eval_k_at_x(k, block_w, x_try)
+                if c_try is not None:
+                    cands.append(c_try)
+
+        for cand in cands:
+            if cand["cost"] < best_total_cost:
+                best_total_cost = cand["cost"]
+                cand_clean = {kk: vv for kk, vv in cand.items() if not kk.startswith("_")}
+                best_plan = cand_clean
     return best_plan
 
 
@@ -1518,52 +1566,8 @@ class BubbleFitCJKRenderer:
         prepared = []
         dlg_raw_sizes = []
 
-        # PRE-PASS: Voronoi split for conjoined double bubbles
-        _, cc_labels, _, _ = cv2.connectedComponentsWithStats(
-            (full_bubble_mask > 127).astype(np.uint8), connectivity=8
-        )
-        comp_to_regs: Dict[int, List[int]] = {}
-        for r_idx, reg in enumerate(regions):
-            if not reg.get("has_bubble", True) or reg.get("use_bbox_only", False):
-                continue
-            bbox = reg.get("bbox_override") or reg["bbox"]
-            rx1, ry1, rx2, ry2 = [max(0, int(v)) for v in bbox]
-            rx2, ry2 = min(W, rx2), min(H, ry2)
-            roi = cc_labels[ry1:ry2, rx1:rx2]
-            if roi.size == 0:
-                continue
-            u, c = np.unique(roi, return_counts=True)
-            cids = [(int(cnt), int(uid)) for uid, cnt in zip(u, c) if uid != 0]
-            if cids:
-                best_cid = max(cids)[1]
-                comp_to_regs.setdefault(best_cid, []).append(r_idx)
-
-        split_masks: Dict[int, np.ndarray] = {}
-        for cid, r_indices in comp_to_regs.items():
-            if len(r_indices) < 2:
-                continue
-            ys_c, xs_c = np.nonzero(cc_labels == cid)
-            if xs_c.size == 0:
-                continue
-            centers = []
-            for ri in r_indices:
-                b = regions[ri].get("bbox_override") or regions[ri]["bbox"]
-                centers.append((0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])))
-            dists = np.stack(
-                [(xs_c.astype(np.float32) - cx) ** 2 + (ys_c.astype(np.float32) - cy) ** 2 for cx, cy in centers],
-                axis=0,
-            )
-            owners = np.argmin(dists, axis=0)
-            for local_i, ri in enumerate(r_indices):
-                m = np.zeros((H, W), dtype=np.uint8)
-                sel = owners == local_i
-                if np.any(sel):
-                    m[ys_c[sel], xs_c[sel]] = 255
-                    nl2, l2, st2, _ = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8), connectivity=8)
-                    if nl2 > 2:
-                        best_sub = 1 + int(np.argmax(st2[1:, cv2.CC_STAT_AREA]))
-                        m = (l2 == best_sub).astype(np.uint8) * 255
-                    split_masks[ri] = m
+        # PRE-PASS: Rectangle-Distance Voronoi split for conjoined double/multi-lobe bubbles
+        split_masks = split_conjoined_bubble_masks(full_bubble_mask, regions)
 
         # PASS 1: Independent contour-optimal sizing per region (original-size & rotation aware)
         all_bboxes = [r.get("bbox_override") or r["bbox"] for r in regions]
@@ -1609,24 +1613,32 @@ class BubbleFitCJKRenderer:
             penalties = get_token_break_penalties(tokens, break_hints) if direction == "v" else []
 
             n_vis = max(1, len(norm_text.replace("\n", "").replace("|", "")))
-            is_large_orig = (orig_font_px is not None) and (orig_font_px >= base_body * 1.90)
+            is_large_orig = (orig_font_px is not None) and (orig_font_px >= base_body * 1.55)
+            is_giant_orig = (orig_font_px is not None) and (orig_font_px >= base_body * 1.90)
 
             if style in ("shout", "title"):
                 hi_cap = max_shout
             elif style == "narration":
-                hi_cap = int(round(base_body * 1.15))
+                hi_cap = int(round(base_body * 1.18))
             elif style == "cute":
                 hi_cap = max_shout if is_large_orig else max_dlg
             else:
-                hi_cap = int(round(base_body * 1.18)) if n_vis <= 4 else max_dlg
+                if n_vis <= 4:
+                    if orig_font_px is not None and orig_font_px > base_body * 1.18:
+                        hi_cap = min(max_dlg, int(round(orig_font_px * 0.92)))
+                    else:
+                        hi_cap = int(round(base_body * 1.22))
+                else:
+                    hi_cap = max_dlg
 
             # Lift upper bound for genuinely large/dramatic original lettering (quads include ~10-15% pad/furigana)
             if is_large_orig and orig_font_px is not None:
-                hi_cap = max(hi_cap, min(max_giant, int(round(orig_font_px * 0.94))))
+                orig_cap_ratio = 0.94 if is_giant_orig else 0.90
+                hi_cap = max(hi_cap, min(max_giant, int(round(orig_font_px * orig_cap_ratio))))
             elif (
                 orig_font_px is not None
                 and style == "dialogue"
-                and orig_font_px <= base_body * 1.55
+                and orig_font_px <= base_body * 1.45
                 and n_vis <= 5
             ):
                 # Keep short normal bubbles (e.g. 2-3 chars) from ballooning above sibling bubbles
@@ -1657,9 +1669,20 @@ class BubbleFitCJKRenderer:
                     region_min, max(region_min, hi_cap),
                     align_snap=False,
                 )
-                if plan is not None and not has_manual_scale and style == "dialogue" and plan["font_size"] > base_body:
-                    shrink = 0.94 if is_large_orig else 0.90
-                    target_sz = max(base_body, int(round(plan["font_size"] * shrink)))
+                plan_fill = (
+                    (float(plan["block_w"]) * float(plan["block_h"])) / max(1.0, float(layout_geom["safe_area"]))
+                    if plan is not None
+                    else 0.0
+                )
+                if (
+                    plan is not None
+                    and not has_manual_scale
+                    and style == "dialogue"
+                    and plan["font_size"] > base_body
+                    and not is_large_orig
+                    and plan_fill >= 0.42
+                ):
+                    target_sz = max(base_body, int(round(plan["font_size"] * 0.90)))
                     p2 = self._find_best_font_size(
                         norm_text, tokens, penalties, layout_geom, direction, style, H,
                         min_body, target_sz, align_snap=True,
@@ -1726,7 +1749,9 @@ class BubbleFitCJKRenderer:
                 ):
                     continue
                 cur_sz = item["plan"]["font_size"]
-                if cur_sz > target_hi:
+                orig_px = item.get("orig_font_px")
+                is_med_emph = (orig_px is not None) and (orig_px >= base_body * 1.45) and (cur_sz <= orig_px * 0.94)
+                if cur_sz > target_hi and not is_med_emph:
                     p_new = self._find_best_font_size(
                         item["norm_text"], item["tokens"], item["penalties"],
                         item["layout_geom"], item["direction"], item["style"], H, min_body, target_hi
@@ -1811,6 +1836,10 @@ class BubbleFitCJKRenderer:
                     px_c = ox + col_x * S
                     cur_y = oy + col_y0 * S
 
+                    # Collect ellipsis dots and dash bars per column for 2-pass stroke-then-ink drawing
+                    ellip_dots: List[Tuple[float, float, float]] = []
+                    dash_bars: List[Tuple[float, float, float, float]] = []
+
                     for tok in col_tokens:
                         if tok.kind == "space":
                             cur_y += tok.cells * step_s
@@ -1819,35 +1848,44 @@ class BubbleFitCJKRenderer:
                         py_c = cur_y + tok_h / 2.0
 
                         if tok.kind == "ellipsis":
-                            dot_r = max(1.8, fs * S * 0.082)
-                            dot_sp = cell_s * 0.27
+                            # Uniform dot pitch (step_s / 3.0) so consecutive `……` forms 6 evenly spaced dots
+                            dot_r = max(1.6, fs * S * 0.064)
+                            dot_sp = step_s / 3.0
                             for di in (-1, 0, 1):
-                                dy = py_c + di * dot_sp
-                                if stroke_col and stroke_px > 0:
-                                    rr = dot_r + stroke_px
-                                    draw.ellipse((px_c - rr, dy - rr, px_c + rr, dy + rr), fill=(*stroke_col, 255))
-                                draw.ellipse((px_c - dot_r, dy - dot_r, px_c + dot_r, dy + dot_r), fill=(*fg, 255))
+                                ellip_dots.append((px_c, py_c + di * dot_sp, dot_r))
 
                         elif tok.kind == "dash":
                             bar_w = max(2.0, fs * S * 0.095)
                             half_h = step_s * 0.52
-                            if stroke_col and stroke_px > 0:
-                                draw.rectangle(
-                                    (px_c - bar_w / 2 - stroke_px, py_c - half_h - stroke_px,
-                                     px_c + bar_w / 2 + stroke_px, py_c + half_h + stroke_px),
-                                    fill=(*stroke_col, 255),
-                                )
-                            draw.rectangle(
-                                (px_c - bar_w / 2, py_c - half_h, px_c + bar_w / 2, py_c + half_h),
-                                fill=(*fg, 255),
-                            )
+                            dash_bars.append((px_c, py_c, bar_w, half_h))
 
                         elif tok.kind == "tcy":
-                            tcy_fs = max(10, int(round(fs * S * (0.76 if len(tok.text) == 2 else 0.65))))
-                            tcy_font = self.get_glyph_font(style, tcy_fs, tok.text)
-                            self._draw_text_with_concentric_stroke(
-                                draw, (px_c, py_c), tok.text, tcy_font, fg, stroke_col, stroke_px, anchor="mm"
-                            )
+                            if tok.text in TCY_PAIRS:
+                                # Tightly-kerned 2-pass vertical TCY punctuation pair (`！？`, `！！`, `？？`, `？！`)
+                                c1, c2 = tok.text[0], tok.text[1]
+                                tcy_fs = max(10, int(round(fs * S * 0.88)))
+                                f1 = self.get_glyph_font(style, tcy_fs, c1)
+                                f2 = self.get_glyph_font(style, tcy_fs, c2)
+                                half_sep = cell_s * 0.215
+                                p1 = (px_c - half_sep, py_c)
+                                p2 = (px_c + half_sep, py_c)
+                                if stroke_col and stroke_px > 0:
+                                    rings = [stroke_px] if stroke_px <= 3 else [max(1, stroke_px // 2), stroke_px]
+                                    for r in rings:
+                                        steps = max(12, int(2 * math.pi * r))
+                                        for k in range(steps):
+                                            ang = 2.0 * math.pi * k / steps
+                                            dx_r, dy_r = r * math.cos(ang), r * math.sin(ang)
+                                            draw.text((p1[0] + dx_r, p1[1] + dy_r), c1, font=f1, fill=(*stroke_col, 255), anchor="mm")
+                                            draw.text((p2[0] + dx_r, p2[1] + dy_r), c2, font=f2, fill=(*stroke_col, 255), anchor="mm")
+                                draw.text(p1, c1, font=f1, fill=(*fg, 255), anchor="mm")
+                                draw.text(p2, c2, font=f2, fill=(*fg, 255), anchor="mm")
+                            else:
+                                tcy_fs = max(10, int(round(fs * S * (0.76 if len(tok.text) == 2 else 0.65))))
+                                tcy_font = self.get_glyph_font(style, tcy_fs, tok.text)
+                                self._draw_text_with_concentric_stroke(
+                                    draw, (px_c, py_c), tok.text, tcy_font, fg, stroke_col, stroke_px, anchor="mm"
+                                )
 
                         elif tok.kind == "latin_rot":
                             l_fs = max(10, int(round(fs * S * 0.85)))
@@ -1900,6 +1938,31 @@ class BubbleFitCJKRenderer:
                             )
 
                         cur_y += tok.cells * step_s
+
+                    # 2-pass dash rendering: all outer strokes first so consecutive `——` has zero mid-bar seam
+                    if dash_bars:
+                        if stroke_col and stroke_px > 0:
+                            for dx_c, dy_c, bw_c, hh_c in dash_bars:
+                                draw.rectangle(
+                                    (dx_c - bw_c / 2 - stroke_px, dy_c - hh_c - stroke_px,
+                                     dx_c + bw_c / 2 + stroke_px, dy_c + hh_c + stroke_px),
+                                    fill=(*stroke_col, 255),
+                                )
+                        for dx_c, dy_c, bw_c, hh_c in dash_bars:
+                            draw.rectangle(
+                                (dx_c - bw_c / 2, dy_c - hh_c, dx_c + bw_c / 2, dy_c + hh_c),
+                                fill=(*fg, 255),
+                            )
+
+                    # 2-pass ellipsis rendering: all capped halos first, then crisp solid dots on top
+                    if ellip_dots:
+                        if stroke_col and stroke_px > 0:
+                            for ex, ey, dr in ellip_dots:
+                                e_st = min(stroke_px, max(1, int(round(dr * 0.85))))
+                                rr = dr + e_st
+                                draw.ellipse((ex - rr, ey - rr, ex + rr, ey + rr), fill=(*stroke_col, 255))
+                        for ex, ey, dr in ellip_dots:
+                            draw.ellipse((ex - dr, ey - dr, ex + dr, ey + dr), fill=(*fg, 255))
 
             if is_rotated:
                 # Positive `angle` = clockwise rotation -> PIL.rotate(-angle)

@@ -79,13 +79,14 @@ def slices(box):
     return np.s_[y1:y2, x1:x2]
 
 
-def geometry(region, shape):
+def geometry(region, shape, extra_pad=0):
     bbox = tuple(int(v) for v in region["bbox"])
     lines = [np.asarray(line, dtype=np.float32) for line in region.get("lines", []) if len(line) >= 3]
     widths = [min(cv2.minAreaRect(line)[1]) for line in lines]
     width = float(np.median(widths)) if widths else min(bbox[2] - bbox[0], bbox[3] - bbox[1])
     margin = min(18, max(8, round(width * 0.32)))
-    bounds = window(bbox, shape, margin)
+    win_pad = max(margin, int(extra_pad))
+    bounds = window(bbox, shape, win_pad)
     x1, y1, x2, y2 = bounds
     polygon = np.zeros((max(0, y2 - y1), max(0, x2 - x1)), np.uint8)
     if polygon.size:
@@ -134,6 +135,72 @@ def _detect_bubble_flat_color(raw_crop, page_prob, bubble, polygon, guard):
     return None
 
 
+def _bubble_flat_residual_ink(raw_crop, b_flat, page_prob, bubble, guard, bbox_rect, width, direction):
+    """Catch furigana and overhanging punctuation (`……`, `！！`, `！？`) inside flat-colored speech bubbles
+    without touching bubble outlines, protruding artwork, or large interior drawings."""
+    bh, bw = bubble.shape[:2]
+    bubble_inner = cv2.erode(bubble.astype(np.uint8), ellipse(3)) > 0
+    if np.count_nonzero(bubble_inner) < 48:
+        return np.zeros((bh, bw), dtype=bool)
+    border_ring = bubble & (~bubble_inner)
+    ink_diff = (np.max(np.abs(raw_crop.astype(np.int16) - b_flat.astype(np.int16)), axis=2) > 18) & bubble
+    if not np.any(ink_diff):
+        return np.zeros((bh, bw), dtype=bool)
+
+    ruby_zone = np.zeros((bh, bw), dtype=bool)
+    ruby_zone |= bbox_rect
+    ys_p, xs_p = np.nonzero(bbox_rect)
+    if xs_p.size > 0:
+        px1, px2 = int(xs_p.min()), int(xs_p.max()) + 1
+        py1, py2 = int(ys_p.min()), int(ys_p.max()) + 1
+        ruby_pad = min(24, max(10, round(width * 0.58)))
+        trail_pad = min(24, max(12, round(width * 0.65)))
+        if str(direction or "v").lower() != "h":
+            # Vertical Japanese: furigana sits to the right; ellipses/punctuation at top or bottom
+            ruby_zone[max(0, py1 - 6):min(bh, py2 + 6), px2:min(bw, px2 + ruby_pad)] = True
+            ruby_zone[py2:min(bh, py2 + trail_pad), max(0, px1 - 4):min(bw, px2 + 6)] = True
+            ruby_zone[max(0, py1 - trail_pad):py1, max(0, px1 - 4):min(bw, px2 + 6)] = True
+        else:
+            # Horizontal Japanese: furigana sits above; ellipses/punctuation at left or right
+            ruby_zone[max(0, py1 - ruby_pad):py1, max(0, px1 - 6):min(bw, px2 + 6)] = True
+            ruby_zone[max(0, py1 - 4):min(bh, py2 + 6), px2:min(bw, px2 + trail_pad)] = True
+            ruby_zone[max(0, py1 - 4):min(bh, py2 + 6), max(0, px1 - trail_pad):px1] = True
+    ruby_zone &= bubble_inner
+    allowed_ext = (guard | bbox_rect | ruby_zone) & bubble_inner
+
+    max_det_area = max(2000, int(round(width * width * 1.8)))
+    max_ruby_w = max(22, int(round(width * 0.68)))
+    max_ruby_h = max(26, int(round(width * 0.78)))
+    max_ruby_area = max(280, int(round(width * width * 0.42)))
+
+    n_d, d_lbl, d_st, _ = cv2.connectedComponentsWithStats(ink_diff.astype(np.uint8), connectivity=8)
+    extra = np.zeros((bh, bw), dtype=bool)
+    for ci in range(1, n_d):
+        cx, cy, cw, ch, area = (
+            int(d_st[ci, cv2.CC_STAT_LEFT]),
+            int(d_st[ci, cv2.CC_STAT_TOP]),
+            int(d_st[ci, cv2.CC_STAT_WIDTH]),
+            int(d_st[ci, cv2.CC_STAT_HEIGHT]),
+            int(d_st[ci, cv2.CC_STAT_AREA]),
+        )
+        cc = d_lbl[cy:cy + ch, cx:cx + cw] == ci
+        if np.any(cc & border_ring[cy:cy + ch, cx:cx + cw]):
+            continue
+        if np.any(cc & allowed_ext[cy:cy + ch, cx:cx + cw]) and area <= max_det_area:
+            prob_win = page_prob[max(0, cy - 2):min(bh, cy + ch + 2), max(0, cx - 2):min(bw, cx + cw + 2)]
+            if prob_win.size and int(prob_win.max()) >= 20:
+                extra[cy:cy + ch, cx:cx + cw] |= cc
+                continue
+        if (
+            cw <= max_ruby_w
+            and ch <= max_ruby_h
+            and area <= max_ruby_area
+            and float(np.mean(ruby_zone[cy:cy + ch, cx:cx + cw][cc])) >= 0.75
+        ):
+            extra[cy:cy + ch, cx:cx + cw] |= cc
+    return extra
+
+
 def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, stroke_probability):
     """Assign pixel masks and preserve regions whose edits conflict or lack text pixels."""
     protected = np.zeros(raw.shape[:2], dtype=bool)
@@ -144,7 +211,8 @@ def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, s
 
     for region in regions:
         region_id = int(region["id"])
-        bounds, polygon, width, margin = geometry(region, raw.shape)
+        extra_pad = 26 if (region_id in erase_ids and region.get("has_bubble")) else 0
+        bounds, polygon, width, margin = geometry(region, raw.shape, extra_pad=extra_pad)
         if not np.any(polygon):
             if region_id in erase_ids:
                 held[region_id] = "invalid_text_geometry"
@@ -177,14 +245,20 @@ def plan_page(probability, bubble_mask, raw, mtu_clean, regions, erase_ids, *, s
                 if b_flat is not None:
                     radius = min(6, max(3, round(width * 0.14)))
                     mask_p, core_p = stroke_mask(page_prob, allowed, radius)
-                    bubble_safe = cv2.erode(bubble.astype(np.uint8), ellipse(1)) > 0
+                    bubble_safe = cv2.erode(bubble.astype(np.uint8), ellipse(2)) > 0
+                    if np.count_nonzero(bubble_safe) < 64:
+                        bubble_safe = cv2.erode(bubble.astype(np.uint8), ellipse(1)) > 0
                     if np.count_nonzero(bubble_safe) < 64:
                         bubble_safe = bubble
-                    poly_near = (cv2.dilate(polygon, ellipse(4)) > 0) & bubble_safe
+                    poly_near = (cv2.dilate(polygon, ellipse(6)) > 0) & bubble_safe
                     ink_diff = np.max(np.abs(raw[area].astype(np.int16) - b_flat.astype(np.int16)), axis=2) > 18
                     ink_local = poly_near & ink_diff
-                    ink_dil = (cv2.dilate(ink_local.astype(np.uint8), ellipse(2)) > 0) & allowed
-                    mask = mask_p | ink_dil
+                    ink_dil = (cv2.dilate(ink_local.astype(np.uint8), ellipse(2)) > 0) & bubble_safe
+                    res_extra = _bubble_flat_residual_ink(
+                        raw[area], b_flat, page_prob, bubble, guard, bbox_rect, width, region.get("direction", "v")
+                    )
+                    res_dil = (cv2.dilate(res_extra.astype(np.uint8), ellipse(2)) > 0) & bubble_safe if np.any(res_extra) else res_extra
+                    mask = mask_p | ink_dil | res_dil
                     core = core_p | ink_local
                     if np.count_nonzero(mask) < 8:
                         mask, core = stroke_mask(stroke_probability()[area], allowed, radius)
