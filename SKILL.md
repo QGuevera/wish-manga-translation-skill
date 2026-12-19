@@ -5,7 +5,7 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 
 # wish-manga-translation-skill — 许愿式全自动漫画汉化工作流
 
-本 skill 将本地视觉引擎（气泡分割 + 文本检测 + MangaOCR + LaMa Large 消字 + BubbleFit-CJK v3.1 轮廓嵌字）与你的多模态理解、高质量翻译及视觉质检能力结合，实现“给一个生肉目录 → 自动交付干净的 `熟肉` 成品 + QA 报告（中间产物全放 `work`，验收后自动清理中间图片节省空间）”的闭环。
+本 skill 将本地视觉引擎（气泡分割 + 文本检测 + MangaOCR + LaMa Large 消字 + BubbleFit-CJK v3.2 轮廓嵌字与叠字保护 + `overlays.json` 人工修改自动重放）与你的多模态理解、高质量翻译、扩散重绘及视觉质检能力结合，实现“给一个生肉目录 → 自动交付干净的 `熟肉` 成品 + 全卷 QA 报告（中间产物全放 `work`，验收后自动清理中间图片节省空间）”的闭环。
 
 ## 工具入口（零硬编码，跨平台通用）
 
@@ -40,7 +40,7 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 3. **目录隔离，保持公共目录干净**：
    - **最终熟肉目录（默认 `<卷目录>/熟肉`）**：汉化结果默认保存在同级 `熟肉` 目录（除非用户另行指定）；**`熟肉` 目录内应当只平铺放置最终成品图片（即 `final` 的内容）**，绝不混入 `text_layers`、消字图、蒙版、预览拼图或 JSON 报告。
    - **独立工作目录（默认 `<卷目录>/work`）**：所有中间产物（OCR 缓存、消字图、蒙版、渲染暂存 `<work_dir>\render_out`、译文 JSON、术语表、QA 报告）专门放入 `work` 中，保持公共目录干净。
-4. **验收后清理中间图片节约空间**：汉化完成并发布成品到 `熟肉` 后，除原始生肉与最终熟肉外，所有中间图片文件（消字图、蒙版、透明文字层、预览拼图、核查截图等）都应当通过 `manga-loc finalize` 清理以节约内存与磁盘空间，仅在 `work` 中保留轻量译文/术语表/QA JSON（仅当用户明确要求保留透明文字层时才加 `--keep-text-layers`）。
+4. **验收后清理中间图片节约空间**：汉化完成并发布成品到 `熟肉` 后，除原始生肉与最终熟肉外，所有中间图片文件（消字图、蒙版、透明文字层、预览拼图、核查截图等）都应当通过 `manga-loc finalize` 清理以节约内存与磁盘空间，仅在 `work` 中保留轻量译文/术语表/QA/`render_state.json`/`overlays.json` 元数据及已登记的局部补丁目录 `work/overlays/`（仅当用户明确要求保留透明文字层时才加 `--keep-text-layers`）。
 5. **人工返工回复规范**：凡人工要求对指定页面返工，修改并发布到 `熟肉` 后，**回复必须为每一张修改后的成品图带上完整路径的可点击超链接**（如 `[067.png](file:///.../熟肉/067.png)`，Windows 路径使用正斜杠 `/`），方便人工直接从侧边栏预览。
 
 ---
@@ -85,7 +85,12 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
      - `dark_panel`：黑底/暗底反白字
      - `cute`：圆体/可爱手写感（撒娇、俏皮、带 `♡` 昵称台词，如「叫我黑子♡」）
      - 带 `large_emphasis_candidate`（`orig_font_ratio >= 1.60`）以及 `orig_font_ratio >= 1.55` 的大字/强调泡会自动按原字大小放大且不被常规对话拉平；如原稿为整页冲击大字或特殊强调，配合 `shout`/`title`/`cute` 及 `font_scale`（`0.45`–`2.60`）或 `font_size` 精确还原压迫感。
-  - **复杂透视招牌 / 手刷美术字（可选）**：对常规气泡以外、带强透视或手刷笔触的店面招牌/雨棚等图形文字，如当前环境具备图像编辑/扩散重绘工具（如 Nano Banana），可按原图局部裁切重绘后对齐复合至招牌区域内（注意遮罩避让周边气泡与框线）；常规对白与旁白仍统一由 BubbleFit-CJK 渲染。
+   - **特殊场景文字（手机屏幕、黑板、招牌、笔记本、海报等）优先采用扩散大模型局部重绘**：
+     - 对常规气泡以外的特殊画内/场景文字（如**手机屏幕/聊天界面、黑板/白板、店面招牌/雨棚、手写笔记本、海报/屏幕、强透视或手刷美术字**等），**如果当前使用本 skill 的 Agent 是 Gemini、GPT 或其他能够调用图像扩散大模型（如 Nano Banana、GPT Image 或内置图像编辑工具）的 Agent，应优先采用扩散大模型进行局部重绘**，统一通过 `manga-loc redraw` 执行（见下文「辅助命令：`redraw`」）：
+       - 有 `GEMINI_API_KEY` / `OPENAI_API_KEY` 或 `gemini-api` CLI 时，直接一条 `manga-loc redraw -w "<work_dir>" --page <pid> --bbox x1,y1,x2,y2 --prompt "..."` 自动裁图、调用扩散模型、按遮罩羽化贴回并登记进 `<work_dir>\overlays.json`。
+       - 若 Agent 使用自身内置的扩散图像工具（例如 Antigravity 的 `image-generator` / GPT 内置绘图工具），先执行 `manga-loc redraw --export-crop` 导出带上下文留白的裁切图与 `.meta.json`，调用 Agent 自带扩散工具重绘后，再用 `manga-loc redraw --crop-meta ... --apply-image <成图>` 自动精准对齐裁回、羽化混合并登记进 `<work_dir>\overlays.json`。
+       - 登记后，将 `redraw` 返回的 `overlapping_region_ids` 对应原 OCR 框在 `translations.json` 中设为 `"skip": true`（防止 BubbleFit 重复嵌字）；后续每次 `render` 都会自动重放这些局部重绘补丁，不会丢活。
+     - **常规对白与旁白仍统一由 BubbleFit-CJK 渲染**；仅当当前 Agent 不具备任何扩散图像重绘能力时，才对倾斜手机屏/特殊场景文字退回使用下方的 `bbox` + `angle` + `use_bbox_only` 常规嵌字方案。
    - **无底框同段成组排版 (`layout_group`)**：
      - 同一画格内顶部对齐的多列无底框旁白/暗底独白会自动成组统一字号、字距与列首基线；若同段独白存在错层或跨列间距略大，显式标相同 `"layout_group": "g1"`（可选 `"group_align": "top" | "keep_y"`）即可整组同步。
    - **字数预算 (`char_budget`) 与 `|` 软断句符**：
@@ -129,6 +134,11 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
   - `final\*.png`：待发布的成品熟肉图
   - `text_layers\*_text.png`：透明 RGBA 文字层（供 QA 遮挡检测与可选 PS 导出）
   - `rendered_sheets\rendered_sheet_*.jpg`：成品 6 页总览拼图
+- **渲染期叠字自动检测与保护（`--on-overlap`）**：`render` 在页面合成前即实时检测同页相邻译文框是否发生叠字（与 QA `text_overlap` 同源判定）。默认 `--on-overlap shrink` 会自动收缩越界框并重排消除叠字，在输出 JSON 的 `overlap_resolved` 中汇报；若自动收缩仍无法消除（或指定 `--on-overlap error`），会先保存成图与报告便于核查，并立即以非零状态码报错拦截（返回 `overlap_unresolved`），无需等到 `finalize` 才发现。
+- **人工修改自动重放与页面锁定（`overlays.json`）**：`render` 会自动读取 `<work_dir>\overlays.json`：
+  - 凡被 `overlay lock` 锁定的手工整页（如目录页、手工尾页），`render` 自动跳过消字与重渲，直接保留原成品并同步到 `render_out\final`（除非显式加 `--ignore-locks`）。
+  - 凡登记的 `patch`（扩散重绘招牌/手机屏/局部修补）和 `text_box`（页边注、章节完结框），`render` 完成后会自动按 `z_order` 重放叠回，彻底杜绝返工丢活。
+- **按页引擎版本记录（`render_state.json`）**：每次 `render` / `finalize` 都会在 `<work_dir>\render_state.json`（及 `layout_meta.json`）按页写入当前引擎版本号 `engine_version`、连体气泡瓣数与已应用 overlay，方便日后算法升级时通过 `manga-loc scan --outdated` 精准定位受影响的旧版页面。
 - 消字底图沿用 MTU ＋ CTD 笔画蒙版选择性合成（纯色直填自动清扫气泡内振假名与外延省略号/标点、复杂背景局部 LaMa）；扩大 `bbox_override` 或设置 `angle` 时会自动同步扩大消字范围与斜泡消字路由；同泡内如有保留印刷字/图案（如 `150万`）或贴边小画（汗滴/Q版头），消字与嵌字引擎会自动避让保护。消字蒙版不足或碰到保留项时，`cleanup_review` 会列出页码和区域 ID 供复核。
 - CTD 权重固定放在 MTU 的 `models/detection/comictextdetector.pt.onnx`。`doctor` 检查权重，`cleanup_ctd_pages` 记录实际运行 CTD 的页数。缺少文字蒙版的旧项目需在新工作目录运行 `extract`。
 
@@ -176,7 +186,7 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 & "<skill_dir>\manga-loc.cmd" finalize -w "<work_dir>" -o "<work_dir>\render_out" --final-dir "<final_dir>"
 ```
 
-- 若为人工指定局部返工，可加 `--pages 066,072` 仅更新目标页成品并清理临时中间图；若用户明确要求保留透明文字层，加 `--keep-text-layers`。
+- **局部返工自动合并整卷 QA 与元数据**：若为人工指定局部返工，加 `--pages 066,072` 仅更新目标页成品并清理临时中间图；`finalize` 会**自动把这几页的 `qa_report.json`、`qa_summary.json`、`active_gt.json`、`layout_meta.json`、`render_state.json` 按页合并回整卷记录并重算全卷总分与通过率**，绝不覆盖其余页面的历史 QA 数据，同时保护 `<work_dir>\overlays\` 内的已登记补丁不被误删。若用户明确要求保留透明文字层，加 `--keep-text-layers`。
 - 完成后向用户输出清晰结果摘要：
   - 成品目录 `<final_dir>`（仅含最终成品图片）、保留的轻量元数据 `<work_dir>\translations.json` / `<work_dir>\glossary.json` / `<work_dir>\qa_summary.json` 及本次清理释放的空间；
   - 关键指标：总页数、已嵌气泡数 / 跳过还原数、QA 总分、气泡一次通过率（`BubblePass%`）、整页零人工率（`PageZeroTouch%`）、`HardFails`、语义拆词率；
@@ -185,10 +195,52 @@ description: Localize Japanese manga into Chinese with local OCR, panel-aware re
 
 ---
 
-## 常用辅助命令：`crop` 局部高清核查
+## 常用辅助命令：`crop` / `scan` / `overlay` / `redraw`
 
-对看不清日文小字或想放大确认排版细节的个别气泡，可导出「原图 | 消字图 | 成品图」高清三联特写（斜气泡自动附加扶正图）：
+### 1. `crop`：局部高清核查
+对看不清日文小字或想放大确认排版细节的个别气泡，可导出「原图 | 消字图 | 成品图」高清三联特写（斜气泡自动附加扶正图；清理中间图后亦可自动回退读取生肉原图）：
 
 ```powershell
 & "<skill_dir>\manga-loc.cmd" crop -w "<work_dir>" -o "<work_dir>\render_out" --items 065:4,071:2 --out "<work_dir>\inspect_crop.png"
+```
+
+### 2. `scan`：快速预扫描（连体气泡 / 旧版本页面 / 已登记覆盖层）
+无需重跑完整 `extract`，直接定位需要定向返工或升级重渲的页码（输出 `actionable_pages_csv`，自动排除锁定页且不残留临时蒙版图）：
+
+```powershell
+# 约 14 秒快速扫描全卷连体气泡页（可加 --outdated 仅筛选旧引擎版本渲染的页）
+& "<skill_dir>\manga-loc.cmd" scan -w "<work_dir>" --conjoined --outdated
+# 仅查看全卷引擎版本分布与已登记的锁定页/补丁
+& "<skill_dir>\manga-loc.cmd" scan -w "<work_dir>" --overlays
+```
+
+### 3. `overlay`：持久化管理手工整页锁定、局部补丁与参数化页边注（`overlays.json`）
+将所有人工修改（手工目录页、局部修补、页边注、章节完结框）登记到 `<work_dir>\overlays.json`，后续每次 `render` 自动跳过锁定页并自动重放所有补丁与文字框：
+
+```powershell
+# 锁定手工整页（如目录页 004、手工尾页 145-148）
+& "<skill_dir>\manga-loc.cmd" overlay lock -w "<work_dir>" --pages 004,145,146,147,148 --note "手工精修页"
+# 从已有熟肉中截取局部区域存档为持久化补丁（或用 --image 指定外部图片）
+& "<skill_dir>\manga-loc.cmd" overlay add -w "<work_dir>" --page 144 --kind patch --bbox 540,1355,995,1420 --from-final --id colophon_144
+# 登记参数化页边注 / 章节完结框（纯 JSON 零图片体积，重渲后自动矢量重绘）
+& "<skill_dir>\manga-loc.cmd" overlay add -w "<work_dir>" --page 076 --kind text_box --bbox 40,1310,220,1380 --text "第2话／完" --bg-color "#FFFFFF" --border-color "#1E1E1E" --border-width 2 --id ch2_end
+# 查看 / 删除 / 独立重放
+& "<skill_dir>\manga-loc.cmd" overlay list -w "<work_dir>"
+& "<skill_dir>\manga-loc.cmd" overlay remove -w "<work_dir>" --id colophon_144 --delete-files
+```
+
+### 4. `redraw`：特殊场景文字扩散大模型局部重绘（自动登记 `overlays.json`）
+用于**手机屏幕、黑板、店面招牌、笔记本、海报**等特殊画内文字。支持两种模式：
+
+```powershell
+# 模式 A：直连扩散模型 API（默认 Gemini Nano Banana 3；亦支持 --provider openai / gemini-cli）
+& "<skill_dir>\manga-loc.cmd" redraw -w "<work_dir>" --page 124 --bbox 410,120,780,310 `
+  --prompt "将咖啡馆招牌上的日文替换为简体中文「绿洲咖啡馆」，严格保持原黑白漫画线条、透视角度、网点与手写笔触，不改动周边区域" `
+  --id cafe_sign_top --apply-to "<work_dir>\render_out"
+
+# 模式 B：两段式配合 Agent 自带扩散工具（如 Antigravity image-generator / GPT 内置绘图）
+& "<skill_dir>\manga-loc.cmd" redraw -w "<work_dir>" --page 136 --bbox 166,844,890,1100 --pad 48 --export-crop "<work_dir>\redraw_136_crop.png"
+# （此处由 Agent 调用自身扩散重绘工具对 redraw_136_crop.png 生成 redraw_136_gen.png）
+& "<skill_dir>\manga-loc.cmd" redraw -w "<work_dir>" --crop-meta "<work_dir>\redraw_136_crop.png.meta.json" `
+  --apply-image "<work_dir>\redraw_136_gen.png" --feather 4 --id notebook_136 --apply-to "<work_dir>\render_out"
 ```

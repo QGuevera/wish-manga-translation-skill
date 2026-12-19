@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wish-manga-translation-skill"
-version = "0.1.0"
-description = "Autonomous wish-style manga localization CLI & Agent Skill powered by BubbleFit-CJK v3.1"
+version = "0.2.0"
+description = "Autonomous wish-style manga localization CLI & Agent Skill powered by BubbleFit-CJK v3.2"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "QGuevera" }]

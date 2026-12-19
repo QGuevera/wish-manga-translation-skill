@@ -865,6 +865,32 @@ def score_system(
             "regions": page_regs,
         }
 
+    return aggregate_qa_report(
+        system_name=system_name,
+        per_page_scores=per_page_scores,
+        page_harmonies=page_harmonies,
+        engineering_meta=engineering_meta,
+    )
+
+
+def _qa_natural_key(name: str) -> List[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", str(name))]
+
+
+def aggregate_qa_report(
+    system_name: str,
+    per_page_scores: Dict[str, Dict[str, Any]],
+    page_harmonies: List[Dict[str, Any]],
+    engineering_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute 6-dimension scores and aggregate key_metrics deterministically from per-page QA data."""
+    engineering_meta = engineering_meta or {}
+    ordered_pages = {k: per_page_scores[k] for k in sorted(per_page_scores.keys(), key=_qa_natural_key)}
+    ordered_harmonies = sorted(
+        [h for h in page_harmonies if h.get("page_id") in ordered_pages],
+        key=lambda h: _qa_natural_key(str(h.get("page_id", ""))),
+    )
+    all_regions = [r for pdata in ordered_pages.values() for r in pdata.get("regions", [])]
     N = max(1, len(all_regions))
 
     ov_scores = [
@@ -932,8 +958,8 @@ def score_system(
     ]
     d4_read = 7.0 * (sum(read_scores) / N)
 
-    if page_harmonies:
-        avg_cv = sum(p["cv"] for p in page_harmonies) / len(page_harmonies)
+    if ordered_harmonies:
+        avg_cv = sum(p["cv"] for p in ordered_harmonies) / len(ordered_harmonies)
         if avg_cv <= 0.14:
             d4_harm = 8.0
         elif avg_cv >= 0.42:
@@ -988,9 +1014,54 @@ def score_system(
             "avg_page_font_cv": round(avg_cv, 3),
             "avg_contrast_delta": round(sum(r["contrast_delta"] for r in all_regions) / N, 1),
         },
-        "page_harmonies": page_harmonies,
-        "pages": per_page_scores,
+        "page_harmonies": ordered_harmonies,
+        "pages": ordered_pages,
     }
+
+
+def merge_qa_reports(
+    existing_report: Dict[str, Any],
+    new_report: Dict[str, Any],
+    updated_pages: Optional[List[str]] = None,
+    valid_pages: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """Merge a partial-page QA report into an existing full-volume QA report and recompute metrics."""
+    merged_pages: Dict[str, Dict[str, Any]] = dict(existing_report.get("pages", {}))
+    if valid_pages is not None:
+        merged_pages = {k: v for k, v in merged_pages.items() if k in valid_pages}
+
+    new_pages = new_report.get("pages", {})
+    if updated_pages is not None:
+        update_set = set(updated_pages)
+        for pid in update_set:
+            if pid in new_pages:
+                merged_pages[pid] = new_pages[pid]
+    else:
+        update_set = set(new_pages.keys())
+        for pid, pdata in new_pages.items():
+            merged_pages[pid] = pdata
+
+    harmony_map: Dict[str, Dict[str, Any]] = {}
+    for h in existing_report.get("page_harmonies", []):
+        pid = h.get("page_id")
+        if pid in merged_pages and pid not in update_set:
+            harmony_map[str(pid)] = h
+    for h in new_report.get("page_harmonies", []):
+        pid = h.get("page_id")
+        if pid in merged_pages and (updated_pages is None or pid in update_set):
+            harmony_map[str(pid)] = h
+
+    eng_meta = {
+        "cleanliness_score": 3.9,
+        "automation_score": float(new_report.get("dimensions", {}).get("D6_batch_workflow_10", 9.8)),
+    }
+    sys_name = str(new_report.get("system") or existing_report.get("system") or "BubbleFit-CJK")
+    return aggregate_qa_report(
+        system_name=sys_name,
+        per_page_scores=merged_pages,
+        page_harmonies=list(harmony_map.values()),
+        engineering_meta=eng_meta,
+    )
 
 
 def build_agent_qa_summary(qa_report: Dict[str, Any]) -> Dict[str, Any]:

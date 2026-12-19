@@ -1,4 +1,4 @@
-"""BubbleFit-CJK v3.1: Contour-Aware Automated CJK Manga Typesetting Engine.
+"""BubbleFit-CJK v3.2: Contour-Aware Automated CJK Manga Typesetting Engine.
 
 Upgraded from v3 (95.2/100 on 99-page / 756-bubble benchmark) with Agent-friendly features:
   - Soft semantic phrase break marker `|` in LLM translations (gives DP a strong bonus
@@ -1550,11 +1550,492 @@ class BubbleFitCJKRenderer:
                     m["plan"] = p_m
                     m["layout_group"] = gname
 
+    def _render_single_item(
+        self,
+        item: Dict[str, Any],
+        clean_rgb: np.ndarray,
+        W: int,
+        H: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Render a single planned region into an isolated RGBA patch + exact render_bbox."""
+        reg = item["reg"]
+        plan = item["plan"]
+        geom = item["geom"]
+        layout_geom = item["layout_geom"]
+        style = item["style"]
+        angle = item["angle"]
+        if plan is None:
+            return None
+
+        S = self.render_scale
+        fg, stroke_col, stroke_ratio = detect_ink_and_stroke(
+            clean_rgb,
+            geom,
+            style,
+            item["has_bubble"],
+            stroke_override=str(reg.get("stroke", "auto")).lower(),
+            ink_override=str(reg.get("ink_color", "auto")).lower(),
+        )
+        fs = int(plan["font_size"])
+        stroke_px = max(1, int(round(fs * stroke_ratio * S))) if stroke_col else 0
+
+        off_xy = reg.get("offset_xy") or [0, 0]
+        dx_nudge = int(round(float(off_xy[0]))) if len(off_xy) >= 2 else 0
+        dy_nudge = int(round(float(off_xy[1]))) if len(off_xy) >= 2 else 0
+
+        is_rotated = abs(angle) >= 0.5
+        pad_c = max(14, int(fs * 0.9))
+        if is_rotated:
+            rw_l, rh_l = layout_geom["bw"], layout_geom["bh"]
+            cw, ch = rw_l + 2 * pad_c, rh_l + 2 * pad_c
+            ox = pad_c * S
+            oy = pad_c * S
+            cx1 = cy1 = 0
+        else:
+            bx1, by1, bw, bh = geom["bx1"] + dx_nudge, geom["by1"] + dy_nudge, geom["bw"], geom["bh"]
+            cx1 = max(0, bx1 - pad_c)
+            cy1 = max(0, by1 - pad_c)
+            cx2 = min(W, bx1 + bw + pad_c)
+            cy2 = min(H, by1 + bh + pad_c)
+            cw, ch = max(1, cx2 - cx1), max(1, cy2 - cy1)
+            ox = (bx1 - cx1) * S
+            oy = (by1 - cy1) * S
+
+        surf = Image.new("RGBA", (cw * S, ch * S), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(surf)
+
+        if plan["direction"] == "h":
+            lines_str = plan["lines"]
+            for row_text, ry in zip(plan["lines"], plan["row_ys"]):
+                px = ox + plan["center_x"] * S
+                py = oy + ry * S
+                self._draw_horizontal_line_with_fallback(
+                    draw, (px, py), row_text, style, fs * S, fg, stroke_col, stroke_px
+                )
+        else:
+            cols = plan["cols"]
+            lines_str = ["".join(t.text for t in c if t.kind != "space") for c in cols]
+            cell_s = plan["cell"] * S
+            step_s = plan["char_step"] * S
+
+            for col_tokens, col_x, col_y0 in zip(cols, plan["col_xs"], plan["col_ys"]):
+                px_c = ox + col_x * S
+                cur_y = oy + col_y0 * S
+
+                ellip_dots: List[Tuple[float, float, float]] = []
+                dash_bars: List[Tuple[float, float, float, float]] = []
+
+                for tok in col_tokens:
+                    if tok.kind == "space":
+                        cur_y += tok.cells * step_s
+                        continue
+                    tok_h = tok.cells * step_s - (step_s - cell_s)
+                    py_c = cur_y + tok_h / 2.0
+
+                    if tok.kind == "ellipsis":
+                        dot_r = max(1.6, fs * S * 0.064)
+                        dot_sp = step_s / 3.0
+                        for di in (-1, 0, 1):
+                            ellip_dots.append((px_c, py_c + di * dot_sp, dot_r))
+
+                    elif tok.kind == "dash":
+                        bar_w = max(2.0, fs * S * 0.095)
+                        half_h = step_s * 0.52
+                        dash_bars.append((px_c, py_c, bar_w, half_h))
+
+                    elif tok.kind == "tcy":
+                        if tok.text in TCY_PAIRS:
+                            c1, c2 = tok.text[0], tok.text[1]
+                            tcy_fs = max(10, int(round(fs * S * 0.88)))
+                            f1 = self.get_glyph_font(style, tcy_fs, c1)
+                            f2 = self.get_glyph_font(style, tcy_fs, c2)
+                            half_sep = cell_s * 0.215
+                            p1 = (px_c - half_sep, py_c)
+                            p2 = (px_c + half_sep, py_c)
+                            if stroke_col and stroke_px > 0:
+                                rings = [stroke_px] if stroke_px <= 3 else [max(1, stroke_px // 2), stroke_px]
+                                for r in rings:
+                                    steps = max(12, int(2 * math.pi * r))
+                                    for k in range(steps):
+                                        ang = 2.0 * math.pi * k / steps
+                                        dx_r, dy_r = r * math.cos(ang), r * math.sin(ang)
+                                        draw.text((p1[0] + dx_r, p1[1] + dy_r), c1, font=f1, fill=(*stroke_col, 255), anchor="mm")
+                                        draw.text((p2[0] + dx_r, p2[1] + dy_r), c2, font=f2, fill=(*stroke_col, 255), anchor="mm")
+                            draw.text(p1, c1, font=f1, fill=(*fg, 255), anchor="mm")
+                            draw.text(p2, c2, font=f2, fill=(*fg, 255), anchor="mm")
+                        else:
+                            tcy_fs = max(10, int(round(fs * S * (0.76 if len(tok.text) == 2 else 0.65))))
+                            tcy_font = self.get_glyph_font(style, tcy_fs, tok.text)
+                            self._draw_text_with_concentric_stroke(
+                                draw, (px_c, py_c), tok.text, tcy_font, fg, stroke_col, stroke_px, anchor="mm"
+                            )
+
+                    elif tok.kind == "latin_rot":
+                        l_fs = max(10, int(round(fs * S * 0.85)))
+                        l_font = self.get_glyph_font(style, l_fs, tok.text)
+                        bb = l_font.getbbox(tok.text)
+                        tw = max(4, bb[2] - bb[0] + stroke_px * 4 + 8)
+                        th = max(4, bb[3] - bb[1] + stroke_px * 4 + 8)
+                        tmp = Image.new("RGBA", (int(tw), int(th)), (0, 0, 0, 0))
+                        td = ImageDraw.Draw(tmp)
+                        self._draw_text_with_concentric_stroke(
+                            td, (tw / 2, th / 2), tok.text, l_font, fg, stroke_col, stroke_px, anchor="mm"
+                        )
+                        rot = tmp.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
+                        surf.alpha_composite(rot, (int(round(px_c - rot.width / 2)), int(round(py_c - rot.height / 2))))
+
+                    elif tok.text in UPPER_RIGHT_PUNCT:
+                        g_font = self.get_glyph_font(style, fs * S, tok.text)
+                        self._draw_text_with_concentric_stroke(
+                            draw,
+                            (px_c + cell_s * 0.22, py_c - cell_s * 0.22),
+                            tok.text,
+                            g_font,
+                            fg,
+                            stroke_col,
+                            stroke_px,
+                            anchor="mm",
+                        )
+
+                    elif tok.text in ROTATE_90_PUNCT:
+                        vform = VERTICAL_FORMS.get(tok.text)
+                        if vform and tok.text != "～":
+                            g_font = self.get_glyph_font(style, fs * S, vform)
+                            self._draw_text_with_concentric_stroke(
+                                draw, (px_c, py_c), vform, g_font, fg, stroke_col, stroke_px, anchor="mm"
+                            )
+                        else:
+                            side = int(round(cell_s * 1.4))
+                            tmp = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+                            td = ImageDraw.Draw(tmp)
+                            g_font = self.get_glyph_font(style, fs * S, tok.text)
+                            self._draw_text_with_concentric_stroke(
+                                td, (side / 2, side / 2), tok.text, g_font, fg, stroke_col, stroke_px, anchor="mm"
+                            )
+                            rot = tmp.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
+                            surf.alpha_composite(rot, (int(round(px_c - rot.width / 2)), int(round(py_c - rot.height / 2))))
+                    else:
+                        g_font = self.get_glyph_font(style, fs * S, tok.text)
+                        self._draw_text_with_concentric_stroke(
+                            draw, (px_c, py_c), tok.text, g_font, fg, stroke_col, stroke_px, anchor="mm"
+                        )
+
+                    cur_y += tok.cells * step_s
+
+                if dash_bars:
+                    if stroke_col and stroke_px > 0:
+                        for dx_c, dy_c, bw_c, hh_c in dash_bars:
+                            draw.rectangle(
+                                (dx_c - bw_c / 2 - stroke_px, dy_c - hh_c - stroke_px,
+                                 dx_c + bw_c / 2 + stroke_px, dy_c + hh_c + stroke_px),
+                                fill=(*stroke_col, 255),
+                            )
+                    for dx_c, dy_c, bw_c, hh_c in dash_bars:
+                        draw.rectangle(
+                            (dx_c - bw_c / 2, dy_c - hh_c, dx_c + bw_c / 2, dy_c + hh_c),
+                            fill=(*fg, 255),
+                        )
+
+                if ellip_dots:
+                    if stroke_col and stroke_px > 0:
+                        for ex, ey, dr in ellip_dots:
+                            e_st = min(stroke_px, max(1, int(round(dr * 0.85))))
+                            rr = dr + e_st
+                            draw.ellipse((ex - rr, ey - rr, ex + rr, ey + rr), fill=(*stroke_col, 255))
+                    for ex, ey, dr in ellip_dots:
+                        draw.ellipse((ex - dr, ey - dr, ex + dr, ey + dr), fill=(*fg, 255))
+
+        surface: Optional[Image.Image] = None
+        dst_x = 0
+        dst_y = 0
+        alpha_np = np.zeros((0, 0), dtype=np.uint8)
+        if is_rotated:
+            rot_surf = surf.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
+            dw = max(1, int(round(rot_surf.width / S)))
+            dh = max(1, int(round(rot_surf.height / S)))
+            down = rot_surf.resize((dw, dh), Image.Resampling.LANCZOS)
+            page_cx = geom["bx1"] + geom["bw"] / 2.0 + dx_nudge
+            page_cy = geom["by1"] + geom["bh"] / 2.0 + dy_nudge
+            paste_x = int(round(page_cx - dw / 2.0))
+            paste_y = int(round(page_cy - dh / 2.0))
+            src_x1 = max(0, -paste_x)
+            src_y1 = max(0, -paste_y)
+            src_x2 = min(dw, W - paste_x)
+            src_y2 = min(dh, H - paste_y)
+            if src_x2 > src_x1 and src_y2 > src_y1:
+                sub = down.crop((src_x1, src_y1, src_x2, src_y2))
+                dst_x = max(0, paste_x)
+                dst_y = max(0, paste_y)
+                surface = sub
+                alpha_np = np.array(sub.getchannel("A"))
+                ay, ax = np.nonzero(alpha_np > 20)
+                render_bbox = (
+                    [int(dst_x + ax.min()), int(dst_y + ay.min()), int(dst_x + ax.max() + 1), int(dst_y + ay.max() + 1)]
+                    if ax.size > 0
+                    else [int(v) for v in item["bbox"]]
+                )
+            else:
+                render_bbox = [int(v) for v in item["bbox"]]
+        else:
+            down = surf.resize((cw, ch), Image.Resampling.LANCZOS)
+            surface = down
+            dst_x, dst_y = cx1, cy1
+            alpha_np = np.array(down.getchannel("A"))
+            ay, ax = np.nonzero(alpha_np > 20)
+            render_bbox = (
+                [int(cx1 + ax.min()), int(cy1 + ay.min()), int(cx1 + ax.max() + 1), int(cy1 + ay.max() + 1)]
+                if ax.size > 0
+                else [int(v) for v in item["bbox"]]
+            )
+
+        rmeta: Dict[str, Any] = {
+            "font_size": fs,
+            "direction": plan["direction"],
+            "lines": lines_str,
+            "vertical_punct_shaped": True,
+            "fg_color": list(fg),
+            "has_stroke": stroke_col is not None,
+            "align_spread_px": round(float(plan.get("align_spread", 0.0)), 2),
+            "render_bbox": render_bbox,
+        }
+        if is_rotated:
+            rmeta["angle"] = round(angle, 1)
+        if item.get("layout_group"):
+            rmeta["layout_group"] = item["layout_group"]
+        if item.get("group_layout_bbox"):
+            rmeta["layout_bbox"] = item["group_layout_bbox"]
+        if item.get("group_aligned_top"):
+            rmeta["group_aligned_top"] = True
+        if geom.get("carved_obstacle"):
+            rmeta["carved_obstacle"] = True
+
+        return {
+            "item": item,
+            "surface": surface,
+            "dst_x": dst_x,
+            "dst_y": dst_y,
+            "alpha": alpha_np,
+            "render_bbox": render_bbox,
+            "rmeta": rmeta,
+        }
+
+    @staticmethod
+    def _slice_rec_alpha(rec: Dict[str, Any], ox1: int, oy1: int, ox2: int, oy2: int) -> np.ndarray:
+        oh, ow = max(0, oy2 - oy1), max(0, ox2 - ox1)
+        out = np.zeros((oh, ow), dtype=bool)
+        alpha = rec.get("alpha")
+        if alpha is None or alpha.size == 0 or oh == 0 or ow == 0:
+            return out
+        dx, dy = int(rec["dst_x"]), int(rec["dst_y"])
+        ah, aw = alpha.shape[:2]
+        sx1, sy1 = max(ox1, dx), max(oy1, dy)
+        sx2, sy2 = min(ox2, dx + aw), min(oy2, dy + ah)
+        if sx2 > sx1 and sy2 > sy1:
+            out[sy1 - oy1 : sy2 - oy1, sx1 - ox1 : sx2 - ox1] = alpha[sy1 - dy : sy2 - dy, sx1 - dx : sx2 - dx] > 45
+        return out
+
+    @classmethod
+    def _detect_rendered_overlaps(cls, rendered: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Detect pairwise text overlaps matching `qa_engine.py`'s `text_overlap` criterion."""
+        overlaps: List[Dict[str, Any]] = []
+        for i in range(len(rendered)):
+            bi = rendered[i]["render_bbox"]
+            ix1, iy1, ix2, iy2 = bi[0] + 1, bi[1] + 1, bi[2] - 1, bi[3] - 1
+            if ix2 <= ix1 or iy2 <= iy1:
+                continue
+            area_i = float((ix2 - ix1) * (iy2 - iy1))
+            for j in range(i + 1, len(rendered)):
+                bj = rendered[j]["render_bbox"]
+                jx1, jy1, jx2, jy2 = bj[0] + 1, bj[1] + 1, bj[2] - 1, bj[3] - 1
+                if jx2 <= jx1 or jy2 <= jy1:
+                    continue
+                ox1, oy1 = max(ix1, jx1), max(iy1, jy1)
+                ox2, oy2 = min(ix2, jx2), min(iy2, jy2)
+                if ox2 <= ox1 or oy2 <= oy1:
+                    continue
+                ov_area = float((ox2 - ox1) * (oy2 - oy1))
+                min_area = max(1.0, min(area_i, float((jx2 - jx1) * (jy2 - jy1))))
+                if ov_area < 24.0 or (ov_area / min_area) < 0.03:
+                    continue
+                ai = cls._slice_rec_alpha(rendered[i], ox1, oy1, ox2, oy2)
+                aj = cls._slice_rec_alpha(rendered[j], ox1, oy1, ox2, oy2)
+                union_px = int(np.sum(ai | aj))
+                if union_px < 16:
+                    continue
+                both_px = int(np.sum(ai & aj))
+                overlaps.append({
+                    "idx_a": i,
+                    "idx_b": j,
+                    "id_a": int(rendered[i]["item"]["reg"]["id"]),
+                    "id_b": int(rendered[j]["item"]["reg"]["id"]),
+                    "overlap_box": [int(ox1), int(oy1), int(ox2), int(oy2)],
+                    "overlap_area": int(ov_area),
+                    "overlap_ratio": round(ov_area / min_area, 4),
+                    "union_alpha_px": union_px,
+                    "both_alpha_px": both_px,
+                })
+        return overlaps
+
+    @staticmethod
+    def _overlap_shrink_priority(rec: Dict[str, Any]) -> float:
+        item = rec["item"]
+        reg = item["reg"]
+        score = float(rec["rmeta"].get("font_size", 0)) * 0.1
+        if reg.get("bbox_override") is not None:
+            score += 100.0
+        if reg.get("custom", False):
+            score += 50.0
+        oxy = reg.get("offset_xy") or [0, 0]
+        if len(oxy) >= 2 and (abs(float(oxy[0])) > 0.5 or abs(float(oxy[1])) > 0.5):
+            score += 20.0
+        if not item.get("has_bubble", True):
+            score += 10.0
+        return score
+
+    def _shrink_rec_away_from(
+        self,
+        rec: Dict[str, Any],
+        blocker_rb: List[int],
+        clean_rgb: np.ndarray,
+        full_bubble_mask: np.ndarray,
+        split_masks: Dict[int, np.ndarray],
+        all_bboxes: List[List[int]],
+        W: int,
+        H: int,
+        min_body: int,
+        gap: int = 4,
+    ) -> Optional[Dict[str, Any]]:
+        """Attempt to clip victim's box/mask away from `blocker_rb` and re-layout so overlap vanishes."""
+        item = rec["item"]
+        reg = item["reg"]
+        cur_bb = [int(v) for v in item["bbox"]]
+        v_rb = rec["render_bbox"]
+        ox1, oy1, ox2, oy2 = [int(v) for v in blocker_rb]
+
+        ix1, iy1 = max(v_rb[0], ox1), max(v_rb[1], oy1)
+        ix2, iy2 = min(v_rb[2], ox2), min(v_rb[3], oy2)
+        ov_w = max(0, ix2 - ix1)
+        ov_h = max(0, iy2 - iy1)
+        vcx, vcy = 0.5 * (v_rb[0] + v_rb[2]), 0.5 * (v_rb[1] + v_rb[3])
+        ocx, ocy = 0.5 * (ox1 + ox2), 0.5 * (oy1 + oy2)
+
+        new_bb = list(cur_bb)
+        axis = "y" if ov_h <= ov_w else "x"
+        if axis == "y":
+            if vcy >= ocy:
+                new_bb[1] = max(cur_bb[1], oy2 + gap)
+            else:
+                new_bb[3] = min(cur_bb[3], oy1 - gap)
+        else:
+            if vcx >= ocx:
+                new_bb[0] = max(cur_bb[0], ox2 + gap)
+            else:
+                new_bb[2] = min(cur_bb[2], ox1 - gap)
+
+        if (new_bb[2] - new_bb[0]) < 12 or (new_bb[3] - new_bb[1]) < 12:
+            return None
+
+        r_idx = int(item.get("r_idx", -1))
+        other_bbs = [b for j, b in enumerate(all_bboxes) if j != r_idx]
+        use_bbox_only = bool(item.get("use_bbox_only", False)) or (not item["has_bubble"])
+        clipped_mask: Optional[np.ndarray] = None
+        if item["has_bubble"] and not use_bbox_only:
+            base_m = split_masks.get(r_idx)
+            if base_m is None:
+                base_m, _ = extract_bubble_interior_mask(full_bubble_mask, cur_bb, True)
+            clipped_mask = base_m.copy()
+            clipped_mask[max(0, oy1 - gap) : min(H, oy2 + gap), max(0, ox1 - gap) : min(W, ox2 + gap)] = 0
+            if axis == "y":
+                if vcy >= ocy:
+                    clipped_mask[: max(0, new_bb[1]), :] = 0
+                else:
+                    clipped_mask[min(H, new_bb[3]) :, :] = 0
+            else:
+                if vcx >= ocx:
+                    clipped_mask[:, : max(0, new_bb[0])] = 0
+                else:
+                    clipped_mask[:, min(W, new_bb[2]) :] = 0
+            if int(np.count_nonzero(clipped_mask > 127)) < 100:
+                clipped_mask = None
+                use_bbox_only = True
+
+        new_geom = compute_bubble_geometry(
+            full_bubble_mask,
+            new_bb,
+            item["has_bubble"],
+            item["direction"],
+            custom_mask=clipped_mask,
+            clean_rgb=clean_rgb,
+            other_bboxes=other_bbs,
+            use_bbox_only=use_bbox_only,
+        )
+        if new_geom.get("safe_area", 0.0) < 60.0 and not use_bbox_only:
+            use_bbox_only = True
+            new_geom = compute_bubble_geometry(
+                full_bubble_mask,
+                new_bb,
+                item["has_bubble"],
+                item["direction"],
+                custom_mask=None,
+                clean_rgb=clean_rgb,
+                other_bboxes=other_bbs,
+                use_bbox_only=True,
+            )
+
+        new_layout_geom = _build_rotated_geometry(new_geom, item["angle"]) if abs(item["angle"]) >= 0.5 else new_geom
+        cur_fs = int(item["plan"]["font_size"])
+        min_try = max(9, min(min_body, cur_fs))
+
+        new_reg = dict(reg)
+        oxy = list(reg.get("offset_xy") or [0, 0])
+        if len(oxy) >= 2:
+            if axis == "y":
+                oxy[1] = 0
+            else:
+                oxy[0] = 0
+            new_reg["offset_xy"] = oxy
+
+        for scale_step in (1.0, 0.90, 0.80):
+            hi_try = max(min_try, int(round(cur_fs * scale_step)))
+            p_new = self._find_best_font_size(
+                item["norm_text"],
+                item["tokens"],
+                item["penalties"],
+                new_layout_geom,
+                item["direction"],
+                item["style"],
+                H,
+                min_try,
+                hi_try,
+                align_snap=False,
+            )
+            if p_new is None:
+                continue
+            cand_item = dict(item)
+            cand_item["reg"] = new_reg
+            cand_item["bbox"] = new_bb
+            cand_item["use_bbox_only"] = use_bbox_only
+            cand_item["geom"] = new_geom
+            cand_item["layout_geom"] = new_layout_geom
+            cand_item["plan"] = p_new
+            cand_item.pop("group_layout_bbox", None)
+            cand_item.pop("group_aligned_top", None)
+            cand_rec = self._render_single_item(cand_item, clean_rgb, W, H)
+            if cand_rec is None:
+                continue
+            cand_rb = cand_rec["render_bbox"]
+            ov_x = max(0, min(cand_rb[2] - 1, ox2 - 1) - max(cand_rb[0] + 1, ox1 + 1))
+            ov_y = max(0, min(cand_rb[3] - 1, oy2 - 1) - max(cand_rb[1] + 1, oy1 + 1))
+            if ov_x * ov_y < 24:
+                return cand_rec
+        return None
+
     def render_page(
         self,
         clean_rgb: np.ndarray,
         full_bubble_mask: np.ndarray,
         regions: List[Dict[str, Any]],
+        on_overlap: str = "shrink",
     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         H, W = clean_rgb.shape[:2]
         base_body = max(14, int(round(H * 0.0215)))
@@ -1713,12 +2194,14 @@ class BubbleFitCJKRenderer:
                 dlg_raw_sizes.append(plan["font_size"])
 
             prepared.append({
+                "r_idx": r_idx,
                 "reg": reg,
                 "bbox": bbox,
                 "norm_text": norm_text,
                 "direction": direction,
                 "style": style,
                 "has_bubble": has_bubble,
+                "use_bbox_only": use_bbox_only,
                 "has_manual_scale": has_manual_scale or (explicit_fs_int is not None),
                 "is_large_orig": is_large_orig,
                 "orig_font_px": orig_font_px,
@@ -1766,266 +2249,97 @@ class BubbleFitCJKRenderer:
                     if p_new is not None and p_new["font_size"] > cur_sz:
                         item["plan"] = p_new
 
-        # PASS 3: 3x Supersampled Anti-Aliased Rendering (with rotation & glyph fallback)
+        # PASS 3: 3x Supersampled Anti-Aliased Rendering + Render-time Overlap Guard (P1-6)
+        rendered: List[Dict[str, Any]] = []
+        for item in prepared:
+            rec = self._render_single_item(item, clean_rgb, W, H)
+            if rec is not None:
+                rendered.append(rec)
+
+        overlap_mode = str(on_overlap or "shrink").lower()
+        overlap_resolved: List[Dict[str, Any]] = []
+        overlap_unresolved: List[Dict[str, Any]] = []
+
+        if overlap_mode != "ignore" and len(rendered) >= 2:
+            cur_overlaps = self._detect_rendered_overlaps(rendered)
+            if cur_overlaps and overlap_mode == "shrink":
+                for _attempt in range(3):
+                    if not cur_overlaps:
+                        break
+                    changed_any = False
+                    for ov in list(cur_overlaps):
+                        ia, ib = ov["idx_a"], ov["idx_b"]
+                        # Verify this pair still overlaps after earlier fixes in this pass
+                        still = [
+                            x for x in self._detect_rendered_overlaps([rendered[ia], rendered[ib]])
+                        ]
+                        if not still:
+                            continue
+                        pa = self._overlap_shrink_priority(rendered[ia])
+                        pb = self._overlap_shrink_priority(rendered[ib])
+                        order = [(ia, ib), (ib, ia)] if pa >= pb else [(ib, ia), (ia, ib)]
+                        fixed = False
+                        for victim_i, blocker_i in order:
+                            old_rec = rendered[victim_i]
+                            cand = self._shrink_rec_away_from(
+                                old_rec,
+                                rendered[blocker_i]["render_bbox"],
+                                clean_rgb,
+                                full_bubble_mask,
+                                split_masks,
+                                all_bboxes,
+                                W,
+                                H,
+                                min_body,
+                            )
+                            if cand is None:
+                                continue
+                            # Ensure the candidate reduces total page overlaps rather than pushing into a third bubble
+                            trial = list(rendered)
+                            trial[victim_i] = cand
+                            if len(self._detect_rendered_overlaps(trial)) < len(cur_overlaps):
+                                overlap_resolved.append({
+                                    "adjusted_id": int(old_rec["item"]["reg"]["id"]),
+                                    "other_id": int(rendered[blocker_i]["item"]["reg"]["id"]),
+                                    "old_bbox": [int(v) for v in old_rec["item"]["bbox"]],
+                                    "new_bbox": [int(v) for v in cand["item"]["bbox"]],
+                                    "old_font_size": int(old_rec["rmeta"]["font_size"]),
+                                    "new_font_size": int(cand["rmeta"]["font_size"]),
+                                })
+                                rendered[victim_i] = cand
+                                all_bboxes[cand["item"]["r_idx"]] = list(cand["item"]["bbox"])
+                                cur_overlaps = self._detect_rendered_overlaps(rendered)
+                                changed_any = True
+                                fixed = True
+                                break
+                        if fixed:
+                            break
+                    if not changed_any:
+                        break
+            overlap_unresolved = [
+                {
+                    "id_a": ov["id_a"],
+                    "id_b": ov["id_b"],
+                    "overlap_box": ov["overlap_box"],
+                    "overlap_area": ov["overlap_area"],
+                    "overlap_ratio": ov["overlap_ratio"],
+                }
+                for ov in cur_overlaps
+            ]
+
         base_img = Image.fromarray(clean_rgb).convert("RGBA")
         text_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         page_meta: Dict[str, Any] = {}
-        S = self.render_scale
+        for rec in rendered:
+            if rec["surface"] is not None:
+                text_layer.alpha_composite(rec["surface"], (rec["dst_x"], rec["dst_y"]))
+                base_img.alpha_composite(rec["surface"], (rec["dst_x"], rec["dst_y"]))
+            page_meta[str(rec["item"]["reg"]["id"])] = rec["rmeta"]
 
-        for item in prepared:
-            reg = item["reg"]
-            plan = item["plan"]
-            geom = item["geom"]
-            layout_geom = item["layout_geom"]
-            style = item["style"]
-            angle = item["angle"]
-            if plan is None:
-                continue
-
-            fg, stroke_col, stroke_ratio = detect_ink_and_stroke(
-                clean_rgb,
-                geom,
-                style,
-                item["has_bubble"],
-                stroke_override=str(reg.get("stroke", "auto")).lower(),
-                ink_override=str(reg.get("ink_color", "auto")).lower(),
-            )
-            fs = int(plan["font_size"])
-            stroke_px = max(1, int(round(fs * stroke_ratio * S))) if stroke_col else 0
-
-            off_xy = reg.get("offset_xy") or [0, 0]
-            dx_nudge = int(round(float(off_xy[0]))) if len(off_xy) >= 2 else 0
-            dy_nudge = int(round(float(off_xy[1]))) if len(off_xy) >= 2 else 0
-
-            is_rotated = abs(angle) >= 0.5
-            pad_c = max(14, int(fs * 0.9))
-            if is_rotated:
-                rw_l, rh_l = layout_geom["bw"], layout_geom["bh"]
-                cw, ch = rw_l + 2 * pad_c, rh_l + 2 * pad_c
-                ox = pad_c * S
-                oy = pad_c * S
-                cx1 = cy1 = 0  # computed after rotating back
-            else:
-                bx1, by1, bw, bh = geom["bx1"] + dx_nudge, geom["by1"] + dy_nudge, geom["bw"], geom["bh"]
-                cx1 = max(0, bx1 - pad_c)
-                cy1 = max(0, by1 - pad_c)
-                cx2 = min(W, bx1 + bw + pad_c)
-                cy2 = min(H, by1 + bh + pad_c)
-                cw, ch = max(1, cx2 - cx1), max(1, cy2 - cy1)
-                ox = (bx1 - cx1) * S
-                oy = (by1 - cy1) * S
-
-            surf = Image.new("RGBA", (cw * S, ch * S), (0, 0, 0, 0))
-            draw = ImageDraw.Draw(surf)
-
-            if plan["direction"] == "h":
-                lines_str = plan["lines"]
-                for row_text, ry in zip(plan["lines"], plan["row_ys"]):
-                    px = ox + plan["center_x"] * S
-                    py = oy + ry * S
-                    self._draw_horizontal_line_with_fallback(
-                        draw, (px, py), row_text, style, fs * S, fg, stroke_col, stroke_px
-                    )
-            else:
-                cols = plan["cols"]
-                lines_str = ["".join(t.text for t in c if t.kind != "space") for c in cols]
-                cell_s = plan["cell"] * S
-                step_s = plan["char_step"] * S
-
-                for col_tokens, col_x, col_y0 in zip(cols, plan["col_xs"], plan["col_ys"]):
-                    px_c = ox + col_x * S
-                    cur_y = oy + col_y0 * S
-
-                    # Collect ellipsis dots and dash bars per column for 2-pass stroke-then-ink drawing
-                    ellip_dots: List[Tuple[float, float, float]] = []
-                    dash_bars: List[Tuple[float, float, float, float]] = []
-
-                    for tok in col_tokens:
-                        if tok.kind == "space":
-                            cur_y += tok.cells * step_s
-                            continue
-                        tok_h = tok.cells * step_s - (step_s - cell_s)
-                        py_c = cur_y + tok_h / 2.0
-
-                        if tok.kind == "ellipsis":
-                            # Uniform dot pitch (step_s / 3.0) so consecutive `……` forms 6 evenly spaced dots
-                            dot_r = max(1.6, fs * S * 0.064)
-                            dot_sp = step_s / 3.0
-                            for di in (-1, 0, 1):
-                                ellip_dots.append((px_c, py_c + di * dot_sp, dot_r))
-
-                        elif tok.kind == "dash":
-                            bar_w = max(2.0, fs * S * 0.095)
-                            half_h = step_s * 0.52
-                            dash_bars.append((px_c, py_c, bar_w, half_h))
-
-                        elif tok.kind == "tcy":
-                            if tok.text in TCY_PAIRS:
-                                # Tightly-kerned 2-pass vertical TCY punctuation pair (`！？`, `！！`, `？？`, `？！`)
-                                c1, c2 = tok.text[0], tok.text[1]
-                                tcy_fs = max(10, int(round(fs * S * 0.88)))
-                                f1 = self.get_glyph_font(style, tcy_fs, c1)
-                                f2 = self.get_glyph_font(style, tcy_fs, c2)
-                                half_sep = cell_s * 0.215
-                                p1 = (px_c - half_sep, py_c)
-                                p2 = (px_c + half_sep, py_c)
-                                if stroke_col and stroke_px > 0:
-                                    rings = [stroke_px] if stroke_px <= 3 else [max(1, stroke_px // 2), stroke_px]
-                                    for r in rings:
-                                        steps = max(12, int(2 * math.pi * r))
-                                        for k in range(steps):
-                                            ang = 2.0 * math.pi * k / steps
-                                            dx_r, dy_r = r * math.cos(ang), r * math.sin(ang)
-                                            draw.text((p1[0] + dx_r, p1[1] + dy_r), c1, font=f1, fill=(*stroke_col, 255), anchor="mm")
-                                            draw.text((p2[0] + dx_r, p2[1] + dy_r), c2, font=f2, fill=(*stroke_col, 255), anchor="mm")
-                                draw.text(p1, c1, font=f1, fill=(*fg, 255), anchor="mm")
-                                draw.text(p2, c2, font=f2, fill=(*fg, 255), anchor="mm")
-                            else:
-                                tcy_fs = max(10, int(round(fs * S * (0.76 if len(tok.text) == 2 else 0.65))))
-                                tcy_font = self.get_glyph_font(style, tcy_fs, tok.text)
-                                self._draw_text_with_concentric_stroke(
-                                    draw, (px_c, py_c), tok.text, tcy_font, fg, stroke_col, stroke_px, anchor="mm"
-                                )
-
-                        elif tok.kind == "latin_rot":
-                            l_fs = max(10, int(round(fs * S * 0.85)))
-                            l_font = self.get_glyph_font(style, l_fs, tok.text)
-                            bb = l_font.getbbox(tok.text)
-                            tw = max(4, bb[2] - bb[0] + stroke_px * 4 + 8)
-                            th = max(4, bb[3] - bb[1] + stroke_px * 4 + 8)
-                            tmp = Image.new("RGBA", (int(tw), int(th)), (0, 0, 0, 0))
-                            td = ImageDraw.Draw(tmp)
-                            self._draw_text_with_concentric_stroke(
-                                td, (tw / 2, th / 2), tok.text, l_font, fg, stroke_col, stroke_px, anchor="mm"
-                            )
-                            rot = tmp.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
-                            surf.alpha_composite(rot, (int(round(px_c - rot.width / 2)), int(round(py_c - rot.height / 2))))
-
-                        elif tok.text in UPPER_RIGHT_PUNCT:
-                            g_font = self.get_glyph_font(style, fs * S, tok.text)
-                            self._draw_text_with_concentric_stroke(
-                                draw,
-                                (px_c + cell_s * 0.22, py_c - cell_s * 0.22),
-                                tok.text,
-                                g_font,
-                                fg,
-                                stroke_col,
-                                stroke_px,
-                                anchor="mm",
-                            )
-
-                        elif tok.text in ROTATE_90_PUNCT:
-                            vform = VERTICAL_FORMS.get(tok.text)
-                            if vform and tok.text != "～":
-                                g_font = self.get_glyph_font(style, fs * S, vform)
-                                self._draw_text_with_concentric_stroke(
-                                    draw, (px_c, py_c), vform, g_font, fg, stroke_col, stroke_px, anchor="mm"
-                                )
-                            else:
-                                side = int(round(cell_s * 1.4))
-                                tmp = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-                                td = ImageDraw.Draw(tmp)
-                                g_font = self.get_glyph_font(style, fs * S, tok.text)
-                                self._draw_text_with_concentric_stroke(
-                                    td, (side / 2, side / 2), tok.text, g_font, fg, stroke_col, stroke_px, anchor="mm"
-                                )
-                                rot = tmp.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC)
-                                surf.alpha_composite(rot, (int(round(px_c - rot.width / 2)), int(round(py_c - rot.height / 2))))
-                        else:
-                            g_font = self.get_glyph_font(style, fs * S, tok.text)
-                            self._draw_text_with_concentric_stroke(
-                                draw, (px_c, py_c), tok.text, g_font, fg, stroke_col, stroke_px, anchor="mm"
-                            )
-
-                        cur_y += tok.cells * step_s
-
-                    # 2-pass dash rendering: all outer strokes first so consecutive `——` has zero mid-bar seam
-                    if dash_bars:
-                        if stroke_col and stroke_px > 0:
-                            for dx_c, dy_c, bw_c, hh_c in dash_bars:
-                                draw.rectangle(
-                                    (dx_c - bw_c / 2 - stroke_px, dy_c - hh_c - stroke_px,
-                                     dx_c + bw_c / 2 + stroke_px, dy_c + hh_c + stroke_px),
-                                    fill=(*stroke_col, 255),
-                                )
-                        for dx_c, dy_c, bw_c, hh_c in dash_bars:
-                            draw.rectangle(
-                                (dx_c - bw_c / 2, dy_c - hh_c, dx_c + bw_c / 2, dy_c + hh_c),
-                                fill=(*fg, 255),
-                            )
-
-                    # 2-pass ellipsis rendering: all capped halos first, then crisp solid dots on top
-                    if ellip_dots:
-                        if stroke_col and stroke_px > 0:
-                            for ex, ey, dr in ellip_dots:
-                                e_st = min(stroke_px, max(1, int(round(dr * 0.85))))
-                                rr = dr + e_st
-                                draw.ellipse((ex - rr, ey - rr, ex + rr, ey + rr), fill=(*stroke_col, 255))
-                        for ex, ey, dr in ellip_dots:
-                            draw.ellipse((ex - dr, ey - dr, ex + dr, ey + dr), fill=(*fg, 255))
-
-            if is_rotated:
-                # Positive `angle` = clockwise rotation -> PIL.rotate(-angle)
-                rot_surf = surf.rotate(-angle, expand=True, resample=Image.Resampling.BICUBIC)
-                dw = max(1, int(round(rot_surf.width / S)))
-                dh = max(1, int(round(rot_surf.height / S)))
-                down = rot_surf.resize((dw, dh), Image.Resampling.LANCZOS)
-                page_cx = geom["bx1"] + geom["bw"] / 2.0 + dx_nudge
-                page_cy = geom["by1"] + geom["bh"] / 2.0 + dy_nudge
-                paste_x = int(round(page_cx - dw / 2.0))
-                paste_y = int(round(page_cy - dh / 2.0))
-                # Clip safely to page boundaries
-                src_x1 = max(0, -paste_x)
-                src_y1 = max(0, -paste_y)
-                src_x2 = min(dw, W - paste_x)
-                src_y2 = min(dh, H - paste_y)
-                if src_x2 > src_x1 and src_y2 > src_y1:
-                    sub = down.crop((src_x1, src_y1, src_x2, src_y2))
-                    dst_x = max(0, paste_x)
-                    dst_y = max(0, paste_y)
-                    text_layer.alpha_composite(sub, (dst_x, dst_y))
-                    base_img.alpha_composite(sub, (dst_x, dst_y))
-                    alpha_np = np.array(sub.getchannel("A"))
-                    ay, ax = np.nonzero(alpha_np > 20)
-                    render_bbox = (
-                        [int(dst_x + ax.min()), int(dst_y + ay.min()), int(dst_x + ax.max() + 1), int(dst_y + ay.max() + 1)]
-                        if ax.size > 0
-                        else [int(v) for v in item["bbox"]]
-                    )
-                else:
-                    render_bbox = [int(v) for v in item["bbox"]]
-            else:
-                down = surf.resize((cw, ch), Image.Resampling.LANCZOS)
-                text_layer.alpha_composite(down, (cx1, cy1))
-                base_img.alpha_composite(down, (cx1, cy1))
-                alpha_np = np.array(down.getchannel("A"))
-                ay, ax = np.nonzero(alpha_np > 20)
-                render_bbox = (
-                    [int(cx1 + ax.min()), int(cy1 + ay.min()), int(cx1 + ax.max() + 1), int(cy1 + ay.max() + 1)]
-                    if ax.size > 0
-                    else [int(v) for v in item["bbox"]]
-                )
-
-            rmeta: Dict[str, Any] = {
-                "font_size": fs,
-                "direction": plan["direction"],
-                "lines": lines_str,
-                "vertical_punct_shaped": True,
-                "fg_color": list(fg),
-                "has_stroke": stroke_col is not None,
-                "align_spread_px": round(float(plan.get("align_spread", 0.0)), 2),
-                "render_bbox": render_bbox,
-            }
-            if is_rotated:
-                rmeta["angle"] = round(angle, 1)
-            if item.get("layout_group"):
-                rmeta["layout_group"] = item["layout_group"]
-            if item.get("group_layout_bbox"):
-                rmeta["layout_bbox"] = item["group_layout_bbox"]
-            if item.get("group_aligned_top"):
-                rmeta["group_aligned_top"] = True
-            if geom.get("carved_obstacle"):
-                rmeta["carved_obstacle"] = True
-            page_meta[str(reg["id"])] = rmeta
+        page_meta["conjoined_lobes"] = len(split_masks)
+        if overlap_resolved:
+            page_meta["overlap_resolved"] = overlap_resolved
+        if overlap_unresolved:
+            page_meta["overlap_unresolved"] = overlap_unresolved
 
         return np.array(base_img.convert("RGB")), np.array(text_layer), page_meta

@@ -462,6 +462,89 @@ class MTUVisionBackend(VisualBackend):
                 )
         return extracted
 
+    def segment_bubbles_batch(
+        self,
+        imgs: List[Path],
+        mask_dir: Path,
+        log_path: Optional[Path] = None,
+    ) -> Dict[str, Path]:
+        """Run MangaLens bubble segmentation in an isolated MTU subprocess (fast ~14s / 150 pages)."""
+        if not self.mtu_dir or not (self.mtu_dir / "manga_translator").is_dir():
+            raise SystemExit(
+                "MTU vision backend directory not found or invalid.\n"
+                "Run `manga-loc doctor` to inspect your environment, or `manga-loc setup --mtu-dir <path>`."
+            )
+        if not self.mtu_python or not self.mtu_python.is_file():
+            raise SystemExit(
+                f"Python interpreter not found inside MTU directory: {self.mtu_dir}\n"
+                "Run `manga-loc setup --mtu-dir <path> --mtu-python <python>` or `manga-loc doctor`."
+            )
+        mask_dir.mkdir(parents=True, exist_ok=True)
+        if not imgs:
+            return {}
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        # If all source images live in the same parent folder, avoid copying them to a temp stage
+        unique_parents = {p.parent.resolve() for p in imgs}
+        if len(unique_parents) == 1:
+            src_dir = next(iter(unique_parents))
+            ml_proc = subprocess.run(
+                [
+                    str(self.mtu_python),
+                    "-c",
+                    _MANGALENS_SUBPROCESS_SCRIPT,
+                    str(src_dir),
+                    str(mask_dir),
+                    json.dumps([p.name for p in imgs], ensure_ascii=False),
+                ],
+                cwd=str(self.mtu_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        else:
+            with TemporaryDirectory(prefix="mangalens_scan_") as tmp_s:
+                stage = Path(tmp_s)
+                names = []
+                for p in imgs:
+                    shutil.copy2(p, stage / p.name)
+                    names.append(p.name)
+                ml_proc = subprocess.run(
+                    [
+                        str(self.mtu_python),
+                        "-c",
+                        _MANGALENS_SUBPROCESS_SCRIPT,
+                        str(stage),
+                        str(mask_dir),
+                        json.dumps(names, ensure_ascii=False),
+                    ],
+                    cwd=str(self.mtu_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(
+                f"EXIT={ml_proc.returncode}\n--- STDOUT ---\n{ml_proc.stdout}\n--- STDERR ---\n{ml_proc.stderr}",
+                encoding="utf-8",
+            )
+        if ml_proc.returncode != 0:
+            err_tail = (ml_proc.stderr or ml_proc.stdout or "").strip()[-600:]
+            raise SystemExit(
+                f"MangaLens bubble segmentation failed (exit {ml_proc.returncode})."
+                + (f" See {log_path}" if log_path else f"\n{err_tail}")
+            )
+        return {p.stem: mask_dir / f"{p.stem}_bubbles.png" for p in imgs}
+
     def repair_batch(self, pages: Dict[str, Any], config_path: Path, result_dir: Path,
                      ctd_model: Path) -> Dict[str, Any]:
         if not self.mtu_dir or not self.mtu_python:

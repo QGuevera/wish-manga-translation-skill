@@ -10,13 +10,19 @@ Subcommands:
   merge-trans  Safely merge batch translations or targeted rework patches into a master
                translations JSON by (page_id, id).
   validate     Verify translation JSON completeness, format, kana leaks, and length budgets.
-  render       Batch or incremental (`--pages`) BubbleFit-CJK v3.1 typesetting + RGBA layers
-               + rendered overview contact sheets.
+  render       Batch or incremental (`--pages`) BubbleFit-CJK typesetting + RGBA layers
+               + render-time overlap guard + automatic `overlays.json` replay & lock skipping.
   qa           6-dimension quantitative acceptance check + actionable `qa_summary.json` +
                side-by-side Raw/Rendered defect contact sheet (`qa_defects_sheet.png`).
   crop         Generate high-res Raw|Clean|Rendered zoomed triptychs for specific `page:id`s.
-  finalize     Publish ONLY final images into `<final_dir>` (default `熟肉`), keep lightweight
-               JSON metadata in `work`, and clean up bulky intermediate images to save disk.
+  scan         Fast pre-scan for conjoined bubbles (`--conjoined`), outdated engine versions
+               (`--outdated`), and registered manual overlays (`--overlays`).
+  overlay      Manage persistent manual page locks, cropped patches, and parametric text boxes
+               in `<work>/overlays.json` (automatically replayed on every `render`).
+  redraw       Localized diffusion-model redraw (Gemini Nano Banana / OpenAI / Agent two-phase
+               `--export-crop` + `--apply-image`) with automatic `overlays.json` registration.
+  finalize     Publish ONLY final images into `<final_dir>` (default `熟肉`), merge partial-page
+               QA/metadata into full-volume records, keep `overlays/`, and clean intermediate images.
 """
 from __future__ import annotations
 
@@ -46,6 +52,34 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from config_loader import resolve_font_paths, resolve_runtime_config
+from engine_version import (
+    ENGINE_ALGORITHM_TAGS,
+    ENGINE_VERSION,
+    SYSTEM_NAME,
+    get_page_engine_version,
+    is_outdated,
+    load_render_state,
+    update_render_state,
+    utc_now_iso,
+)
+from overlays import (
+    OVERLAYS_ASSET_DIR,
+    apply_page_overlays,
+    get_locked_pages,
+    get_page_overlays,
+    is_page_locked,
+    load_overlays,
+    normalize_page_id,
+    overlays_asset_dir,
+    overlays_json_path,
+    parse_color,
+    remove_overlays,
+    resolve_final_dir,
+    resolve_locked_page_source,
+    sanitize_overlay_id,
+    store_overlay_asset,
+    upsert_overlay,
+)
 
 VALID_STYLES = {"dialogue", "shout", "narration", "title", "dark_panel", "cute"}
 VALID_DIRS = {"v", "h"}
@@ -856,14 +890,51 @@ def _normalize_trans_payload(data: Any) -> Dict[str, List[Dict[str, Any]]]:
     raise ValueError("Translations JSON must be an object mapping page_id -> list of items (or {'pages': {...}})")
 
 
-def _load_project_manifest(work_dir: Path) -> Dict[str, Any]:
+def _load_project_manifest(work_dir: Path, require_text_masks: bool = True) -> Dict[str, Any]:
     path = work_dir / "project_manifest.json"
     if not path.is_file():
         raise SystemExit(f"Project manifest missing: {path}. Run `manga-loc extract` first.")
     manifest = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not manifest.get("pages") or any(not page.get("text_mask_path") for page in manifest["pages"].values()):
+    if not manifest.get("pages"):
+        raise SystemExit(f"Project manifest has no pages: {path}. Run `manga-loc extract` first.")
+    if require_text_masks and any(not page.get("text_mask_path") for page in manifest["pages"].values()):
         raise SystemExit(f"MTU + CTD requires a project with text masks: {path}. Run `manga-loc extract` in a fresh work directory.")
     return manifest
+
+
+def _resolve_raw_image(manifest: Dict[str, Any], work_dir: Path, page_id: str) -> Optional[Path]:
+    """Locate a page's raw image even after `finalize` has cleaned `work/raw_stage`."""
+    pinfo = manifest.get("pages", {}).get(page_id) or {}
+    raw_p = pinfo.get("raw_path")
+    if raw_p:
+        cand = Path(str(raw_p))
+        if cand.is_file():
+            return cand.resolve()
+    src_dir = manifest.get("source_dir")
+    if src_dir:
+        sdir = Path(str(src_dir))
+        if sdir.is_dir():
+            for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                cand = sdir / f"{page_id}{ext}"
+                if cand.is_file():
+                    return cand.resolve()
+            # Case-insensitive stem fallback
+            for f in sdir.iterdir():
+                if f.is_file() and f.suffix.lower() in IMAGE_EXTS and f.stem == page_id:
+                    return f.resolve()
+    raw_stage = work_dir / "raw_stage"
+    if raw_stage.is_dir():
+        for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+            cand = raw_stage / f"{page_id}{ext}"
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def _file_markdown_link(path: Path) -> str:
+    posix_path = str(path.resolve()).replace("\\", "/")
+    uri = f"file:///{posix_path.lstrip('/')}"
+    return f"[{path.name}]({uri})"
 
 
 def cmd_merge_trans(args: argparse.Namespace) -> None:
@@ -1271,7 +1342,14 @@ def cmd_render(args: argparse.Namespace) -> None:
 
     manifest = _load_project_manifest(work_dir)
     trans_pages = _normalize_trans_payload(json.loads(trans_path.read_text(encoding="utf-8-sig")))
-    renderer = BubbleFitCJKRenderer(fonts=default_fonts(), render_scale=3)
+    fonts_map = default_fonts()
+    renderer = BubbleFitCJKRenderer(fonts=fonts_map, render_scale=3)
+
+    use_overlays = not bool(getattr(args, "no_overlays", False))
+    ignore_locks = bool(getattr(args, "ignore_locks", False))
+    on_overlap = str(getattr(args, "on_overlap", "shrink") or "shrink").lower()
+    overlays_data = load_overlays(work_dir) if use_overlays else {"schema_version": 1, "overlays": []}
+    delivery_final_dir = resolve_final_dir(work_dir, manifest, getattr(args, "final_dir", None))
 
     meta_path = out_dir / "layout_meta.json"
     gt_path = out_dir / "active_gt.json"
@@ -1284,118 +1362,220 @@ def cmd_render(args: argparse.Namespace) -> None:
         if not target_pages:
             raise SystemExit(f"No matching pages for --pages={args.pages}")
 
+    locked_pages: List[str] = []
+    locked_entries: Dict[str, Dict[str, Any]] = {}
+    render_pages: List[str] = []
+    for page_id in target_pages:
+        lock_entry = is_page_locked(overlays_data, page_id) if (use_overlays and not ignore_locks) else None
+        if lock_entry is not None:
+            locked_pages.append(page_id)
+            locked_entries[page_id] = lock_entry
+        else:
+            render_pages.append(page_id)
+
     rendered_bubbles = 0
     skipped_bubbles = 0
-    cleanup_review = []
+    cleanup_review: List[Dict[str, Any]] = []
+    overlays_applied: Dict[str, List[str]] = {}
+    overlap_resolved_all: List[Dict[str, Any]] = []
+    overlap_unresolved_all: List[Dict[str, Any]] = []
+    state_updates: Dict[str, Dict[str, Any]] = {}
+    now_iso = utc_now_iso()
 
-    selections = {}
-    requests = {}
-    for page_id in target_pages:
-        pinfo = manifest["pages"][page_id]
-        t_list = trans_pages.get(page_id, [])
-        active, erase_ids, custom_cleanup = _select_render_regions(pinfo["regions"], t_list)
-        selections[page_id] = active
-        manifest_active_cnt = sum(1 for r in active if not r.get("custom"))
-        skipped_bubbles += len(pinfo["regions"]) - manifest_active_cnt
+    for directory in (final_dir, layer_dir, eff_clean_dir):
+        directory.mkdir(parents=True, exist_ok=True)
 
-        # Propagate expanding bbox_override, angle, and direction overrides into selective cleanup
-        edits_by_id = {int(it["id"]): it for it in t_list if "id" in it}
-        erase_id_set = set(erase_ids)
-        cleanup_regions = []
-        for mr in pinfo["regions"]:
-            bid = int(mr["id"])
-            ed = edits_by_id.get(bid, {})
-            cr = dict(mr)
-            if ed.get("direction") is not None:
-                cr["direction"] = ed["direction"]
-            if ed.get("angle") is not None:
-                try:
-                    cr["angle"] = float(ed["angle"])
-                except Exception:
-                    pass
-            if bid in erase_id_set and _is_valid_bbox(ed.get("bbox_override")):
-                bb_o = [int(round(float(v))) for v in ed["bbox_override"]]
-                ob = mr["bbox"]
-                expands = (
-                    bb_o[0] < ob[0] - 2
-                    or bb_o[1] < ob[1] - 2
-                    or bb_o[2] > ob[2] + 2
-                    or bb_o[3] > ob[3] + 2
-                )
-                if expands:
-                    cr["bbox"] = [min(ob[0], bb_o[0]), min(ob[1], bb_o[1]), max(ob[2], bb_o[2]), max(ob[3], bb_o[3])]
-                    orig_lines = list(mr.get("lines") or [])
-                    if orig_lines:
-                        quad_o = [[bb_o[0], bb_o[1]], [bb_o[2], bb_o[1]], [bb_o[2], bb_o[3]], [bb_o[0], bb_o[3]]]
-                        cr["lines"] = orig_lines + [quad_o]
-                    else:
-                        cr["lines"] = []
-            cleanup_regions.append(cr)
-        cleanup_regions.extend(custom_cleanup)
-        requests[page_id] = dict(pinfo, regions=cleanup_regions, erase_ids=erase_ids)
+    # Preserve locked pages without re-running cleanup or BubbleFit typesetting
+    for page_id in locked_pages:
+        lock_entry = locked_entries[page_id]
+        src_img = resolve_locked_page_source(
+            work_dir, lock_entry, render_out=out_dir, final_dir=delivery_final_dir
+        )
+        if src_img is None or not src_img.is_file():
+            raise SystemExit(
+                f"Page {page_id} is locked by overlay '{lock_entry.get('id')}', "
+                f"but no preserved image was found in {delivery_final_dir} or {final_dir}. "
+                f"Provide `source_path`, run `manga-loc overlay unlock -w <work> --pages {page_id}`, "
+                f"or pass `--ignore-locks`."
+            )
+        dst_png = final_dir / f"{page_id}.png"
+        if src_img.resolve() != dst_png.resolve():
+            if src_img.suffix.lower() == ".png":
+                shutil.copy2(src_img, dst_png)
+            else:
+                with Image.open(src_img) as lim:
+                    lim.convert("RGB").save(dst_png)
+        prev_m = dict(all_meta.get(page_id, {})) if isinstance(all_meta.get(page_id), dict) else {}
+        prev_m.update({
+            "locked": True,
+            "lock_overlay_id": str(lock_entry.get("id")),
+            "locked_source": str(src_img),
+            "rendered_at": now_iso,
+            "cleanup_review": [],
+        })
+        prev_m.setdefault("engine_version", "locked")
+        all_meta[page_id] = prev_m
+        gt_eval.get("pages", {}).pop(page_id, None)
+        state_updates[page_id] = {
+            "engine_version": prev_m.get("engine_version", "locked"),
+            "rendered_at": now_iso,
+            "locked": True,
+            "lock_overlay_id": str(lock_entry.get("id")),
+            "applied_overlays": [str(lock_entry.get("id"))],
+        }
 
-    config_path = work_dir / "extract_config.json"
-    runtime = resolve_runtime_config({"backend": manifest["backend"], "mtu_dir": manifest.get("mtu_dir"),
-                                      "mtu_python": manifest.get("mtu_python")})
-    backend = _get_visual_backend(runtime)
-    ctd_model = backend.require_ctd_model()
-    if not config_path.is_file():
-        raise SystemExit(f"Extraction configuration missing: {config_path}. Run `manga-loc extract` first.")
-    signature = hashlib.sha256(config_path.read_bytes())
-    signature.update((SCRIPT_DIR / "mtu_cleanup_worker.py").read_bytes())
-    signature.update(ctd_model.read_bytes())
-    cleanup_keys = {}
-    cached = {}
-    for page_id, page in requests.items():
-        try:
-            key = _cleanup_key(page, signature)
-        except FileNotFoundError as exc:
-            raise SystemExit(f"MTU + CTD input missing for page {page_id}: {exc.filename}. Run `manga-loc extract` first.") from exc
-        cleanup_keys[page_id] = key
-        previous = all_meta.get(page_id, {})
-        effective = eff_clean_dir / f"{page_id}.png"
-        if (previous.get("cleanup_key") == key and "cleanup" in previous and effective.is_file()
-                and hashlib.sha256(effective.read_bytes()).hexdigest() == previous.get("cleanup_image_hash")):
-            cached[page_id] = previous["cleanup"]
+    cached: Dict[str, Any] = {}
+    selective: Dict[str, Any] = {}
 
-    with TemporaryDirectory(prefix="cleanup-", dir=work_dir) as staging:
-        staging_dir = Path(staging)
-        pending = {page_id: page for page_id, page in requests.items() if page_id not in cached}
-        selective = dict(cached)
-        if pending:
-            selective.update(backend.repair_batch(pending, config_path, staging_dir, ctd_model))
-
-        for directory in (final_dir, layer_dir, eff_clean_dir):
-            directory.mkdir(parents=True, exist_ok=True)
-        for page_id in target_pages:
+    if render_pages:
+        selections = {}
+        requests = {}
+        for page_id in render_pages:
             pinfo = manifest["pages"][page_id]
-            eff_clean_path = eff_clean_dir / f"{page_id}.png"
-            if page_id in pending:
-                eff_clean_path.write_bytes((staging_dir / f"{page_id}.png").read_bytes())
-            with Image.open(pinfo["mask_path"]) as image:
-                bmask = np.array(image.convert("L"))
-            with Image.open(eff_clean_path) as image:
-                clean_rgb = np.array(image.convert("RGB"))
-            result = selective[page_id]
-            held = result["held"]
-            review = [{"page": page_id, "id": r["id"], "bbox": r["bbox"], "reason": held[str(r["id"])]}
-                      for r in requests[page_id]["regions"] if str(r["id"]) in held]
-            active_regs = [r for r in selections[page_id] if str(r["id"]) not in held]
+            t_list = trans_pages.get(page_id, [])
+            active, erase_ids, custom_cleanup = _select_render_regions(pinfo["regions"], t_list)
+            selections[page_id] = active
+            manifest_active_cnt = sum(1 for r in active if not r.get("custom"))
+            skipped_bubbles += len(pinfo["regions"]) - manifest_active_cnt
 
-            out_rgb, text_rgba, pmeta = renderer.render_page(clean_rgb, bmask, active_regs)
-            Image.fromarray(out_rgb).save(final_dir / f"{page_id}.png")
-            Image.fromarray(text_rgba, mode="RGBA").save(layer_dir / f"{page_id}_text.png")
-            pmeta["cleanup"] = result
-            pmeta["cleanup_review"] = review
-            pmeta["cleanup_key"] = cleanup_keys[page_id]
-            pmeta["cleanup_image_hash"] = hashlib.sha256(eff_clean_path.read_bytes()).hexdigest()
-            cleanup_review.extend(review)
-            rendered_bubbles += len(active_regs)
-            all_meta[page_id] = pmeta
-            gt_eval["pages"][page_id] = {"regions": active_regs}
+            # Propagate expanding bbox_override, angle, and direction overrides into selective cleanup
+            edits_by_id = {int(it["id"]): it for it in t_list if "id" in it}
+            erase_id_set = set(erase_ids)
+            cleanup_regions = []
+            for mr in pinfo["regions"]:
+                bid = int(mr["id"])
+                ed = edits_by_id.get(bid, {})
+                cr = dict(mr)
+                if ed.get("direction") is not None:
+                    cr["direction"] = ed["direction"]
+                if ed.get("angle") is not None:
+                    try:
+                        cr["angle"] = float(ed["angle"])
+                    except Exception:
+                        pass
+                if bid in erase_id_set and _is_valid_bbox(ed.get("bbox_override")):
+                    bb_o = [int(round(float(v))) for v in ed["bbox_override"]]
+                    ob = mr["bbox"]
+                    expands = (
+                        bb_o[0] < ob[0] - 2
+                        or bb_o[1] < ob[1] - 2
+                        or bb_o[2] > ob[2] + 2
+                        or bb_o[3] > ob[3] + 2
+                    )
+                    if expands:
+                        cr["bbox"] = [min(ob[0], bb_o[0]), min(ob[1], bb_o[1]), max(ob[2], bb_o[2]), max(ob[3], bb_o[3])]
+                        orig_lines = list(mr.get("lines") or [])
+                        if orig_lines:
+                            quad_o = [[bb_o[0], bb_o[1]], [bb_o[2], bb_o[1]], [bb_o[2], bb_o[3]], [bb_o[0], bb_o[3]]]
+                            cr["lines"] = orig_lines + [quad_o]
+                        else:
+                            cr["lines"] = []
+                cleanup_regions.append(cr)
+            cleanup_regions.extend(custom_cleanup)
+            requests[page_id] = dict(pinfo, regions=cleanup_regions, erase_ids=erase_ids)
+
+        config_path = work_dir / "extract_config.json"
+        runtime = resolve_runtime_config({
+            "backend": manifest["backend"],
+            "mtu_dir": manifest.get("mtu_dir"),
+            "mtu_python": manifest.get("mtu_python"),
+        })
+        backend = _get_visual_backend(runtime)
+        ctd_model = backend.require_ctd_model()
+        if not config_path.is_file():
+            raise SystemExit(f"Extraction configuration missing: {config_path}. Run `manga-loc extract` first.")
+        signature = hashlib.sha256(config_path.read_bytes())
+        signature.update((SCRIPT_DIR / "mtu_cleanup_worker.py").read_bytes())
+        signature.update(ctd_model.read_bytes())
+        cleanup_keys = {}
+        for page_id, page in requests.items():
+            try:
+                key = _cleanup_key(page, signature)
+            except FileNotFoundError as exc:
+                raise SystemExit(f"MTU + CTD input missing for page {page_id}: {exc.filename}. Run `manga-loc extract` first.") from exc
+            cleanup_keys[page_id] = key
+            previous = all_meta.get(page_id, {})
+            effective = eff_clean_dir / f"{page_id}.png"
+            if (previous.get("cleanup_key") == key and "cleanup" in previous and effective.is_file()
+                    and hashlib.sha256(effective.read_bytes()).hexdigest() == previous.get("cleanup_image_hash")):
+                cached[page_id] = previous["cleanup"]
+
+        with TemporaryDirectory(prefix="cleanup-", dir=work_dir) as staging:
+            staging_dir = Path(staging)
+            pending = {page_id: page for page_id, page in requests.items() if page_id not in cached}
+            selective = dict(cached)
+            if pending:
+                selective.update(backend.repair_batch(pending, config_path, staging_dir, ctd_model))
+
+            for page_id in render_pages:
+                pinfo = manifest["pages"][page_id]
+                eff_clean_path = eff_clean_dir / f"{page_id}.png"
+                if page_id in pending:
+                    eff_clean_path.write_bytes((staging_dir / f"{page_id}.png").read_bytes())
+                with Image.open(pinfo["mask_path"]) as image:
+                    bmask = np.array(image.convert("L"))
+                with Image.open(eff_clean_path) as image:
+                    clean_rgb = np.array(image.convert("RGB"))
+                result = selective[page_id]
+                held = result["held"]
+                review = [{"page": page_id, "id": r["id"], "bbox": r["bbox"], "reason": held[str(r["id"])]}
+                          for r in requests[page_id]["regions"] if str(r["id"]) in held]
+                active_regs = [r for r in selections[page_id] if str(r["id"]) not in held]
+
+                out_rgb, text_rgba, pmeta = renderer.render_page(
+                    clean_rgb, bmask, active_regs, on_overlap=on_overlap
+                )
+
+                # Replay registered patch & text_box overlays from `<work>/overlays.json` (P0-1)
+                applied_ids: List[str] = []
+                if use_overlays:
+                    out_rgb, applied_ids = apply_page_overlays(
+                        out_rgb,
+                        page_id,
+                        work_dir,
+                        overlays_data=overlays_data,
+                        fonts=fonts_map,
+                        final_dir=delivery_final_dir,
+                    )
+                    if applied_ids:
+                        overlays_applied[page_id] = applied_ids
+
+                Image.fromarray(out_rgb).save(final_dir / f"{page_id}.png")
+                Image.fromarray(text_rgba, mode="RGBA").save(layer_dir / f"{page_id}_text.png")
+
+                pmeta["cleanup"] = result
+                pmeta["cleanup_review"] = review
+                pmeta["cleanup_key"] = cleanup_keys[page_id]
+                pmeta["cleanup_image_hash"] = hashlib.sha256(eff_clean_path.read_bytes()).hexdigest()
+                pmeta["engine_version"] = ENGINE_VERSION
+                pmeta["algorithm_tags"] = list(ENGINE_ALGORITHM_TAGS)
+                pmeta["rendered_at"] = now_iso
+                pmeta["locked"] = False
+                pmeta["applied_overlays"] = applied_ids
+
+                for ev in pmeta.get("overlap_resolved", []):
+                    overlap_resolved_all.append(dict(ev, page=page_id))
+                for ev in pmeta.get("overlap_unresolved", []):
+                    overlap_unresolved_all.append(dict(ev, page=page_id))
+
+                cleanup_review.extend(review)
+                rendered_bubbles += len(active_regs)
+                all_meta[page_id] = pmeta
+                gt_eval["pages"][page_id] = {"regions": active_regs}
+                state_updates[page_id] = {
+                    "engine_version": ENGINE_VERSION,
+                    "rendered_at": now_iso,
+                    "locked": False,
+                    "applied_overlays": applied_ids,
+                    "conjoined_lobes": int(pmeta.get("conjoined_lobes", 0)),
+                    "bubble_count": len(active_regs),
+                    "overlap_resolved_count": len(pmeta.get("overlap_resolved", [])),
+                    "overlap_unresolved_count": len(pmeta.get("overlap_unresolved", [])),
+                }
 
     meta_path.write_text(json.dumps(all_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     gt_path.write_text(json.dumps(gt_eval, ensure_ascii=False, indent=2), encoding="utf-8")
+    update_render_state(work_dir, state_updates, valid_pages=manifest["pages"].keys())
 
     sheet_paths: List[str] = []
     if not args.no_sheets:
@@ -1405,13 +1585,22 @@ def cmd_render(args: argparse.Namespace) -> None:
         )
         sheet_paths = _build_contact_sheets(all_final, sheets_dir, prefix="rendered_sheet", per_sheet=6, cols=3)
 
+    has_blocking_overlap = bool(overlap_unresolved_all and on_overlap in ("shrink", "error"))
     emit_json({
-        "status": "ok",
+        "status": "overlap_error" if has_blocking_overlap else "ok",
         "command": "render",
+        "engine_version": ENGINE_VERSION,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
-        "pages_rendered": target_pages,
+        "pages_rendered": render_pages,
+        "pages_locked_skipped": locked_pages,
+        "overlays_applied": overlays_applied,
         "rendered_bubbles": rendered_bubbles,
         "skipped_bubbles": skipped_bubbles,
+        "overlap_mode": on_overlap,
+        "overlap_resolved_count": len(overlap_resolved_all),
+        "overlap_resolved": overlap_resolved_all,
+        "overlap_unresolved_count": len(overlap_unresolved_all),
+        "overlap_unresolved": overlap_unresolved_all,
         "cleanup_review_count": len(cleanup_review),
         "cleanup_review": cleanup_review,
         "cleanup_cache_hits": len(cached),
@@ -1420,6 +1609,8 @@ def cmd_render(args: argparse.Namespace) -> None:
         "text_layers_dir": str(layer_dir),
         "rendered_sheets": sheet_paths,
     })
+    if has_blocking_overlap:
+        sys.exit(2)
 
 
 def cmd_qa(args: argparse.Namespace) -> None:
@@ -1438,13 +1629,24 @@ def cmd_qa(args: argparse.Namespace) -> None:
     gt_eval = json.loads(gt_path.read_text(encoding="utf-8-sig"))
     recorded = json.loads(meta_path.read_text(encoding="utf-8-sig"))
     clean_dir = out_dir / "effective_clean"
-    for page_id in gt_eval["pages"]:
+
+    locked_skipped: List[str] = []
+    eval_pages: Dict[str, Any] = {}
+    for page_id, pdata in gt_eval.get("pages", {}).items():
+        if isinstance(recorded.get(page_id), dict) and recorded[page_id].get("locked") is True:
+            locked_skipped.append(page_id)
+            continue
         if ("ctd_device" not in recorded.get(page_id, {}).get("cleanup", {})
                 or not (clean_dir / f"{page_id}.png").is_file()):
             raise SystemExit(f"MTU + CTD render data missing for page {page_id}. Run `manga-loc render` first.")
+        eval_pages[page_id] = pdata
+    for page_id, meta in recorded.items():
+        if isinstance(meta, dict) and meta.get("locked") is True and page_id not in locked_skipped:
+            locked_skipped.append(page_id)
+
     qa_report = score_system(
-        system_name="BubbleFit-CJK-v3.1",
-        gt_data=gt_eval,
+        system_name=SYSTEM_NAME,
+        gt_data={"pages": eval_pages},
         clean_dir=clean_dir,
         mask_dir=work_dir / "bubble_masks",
         rendered_dir=final_dir,
@@ -1452,7 +1654,11 @@ def cmd_qa(args: argparse.Namespace) -> None:
         engineering_meta={"cleanliness_score": 3.9, "automation_score": 9.8},
     )
     summary = build_agent_qa_summary(qa_report)
-    cleanup_review = [item for meta in recorded.values() for item in meta.get("cleanup_review", [])]
+    cleanup_review = [
+        item
+        for pid in eval_pages
+        for item in (recorded.get(pid, {}).get("cleanup_review", []) if isinstance(recorded.get(pid), dict) else [])
+    ]
     summary["cleanup_review_count"] = len(cleanup_review)
     summary["cleanup_review"] = cleanup_review
     if cleanup_review:
@@ -1475,6 +1681,7 @@ def cmd_qa(args: argparse.Namespace) -> None:
     emit_json({
         "status": "ok",
         "command": "qa",
+        "engine_version": ENGINE_VERSION,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "verdict": summary["verdict"],
         "total_score": summary["total_score"],
@@ -1483,6 +1690,7 @@ def cmd_qa(args: argparse.Namespace) -> None:
         "hard_fail_count": summary["hard_fail_count"],
         "fail_count": summary["fail_count"],
         "style_hint_count": summary["style_hint_count"],
+        "locked_pages_skipped": sorted(locked_skipped, key=natural_key),
         "cleanup_review_count": len(cleanup_review),
         "cleanup_review": cleanup_review[:16],
         "semantic_split_pct": summary["key_metrics"]["semantic_split_pct"],
@@ -1573,9 +1781,13 @@ def cmd_crop(args: argparse.Namespace) -> None:
             font=f_hdr,
         )
         crop_bb = reg.get("bubble_bbox") if (abs(ang) >= 15.0 and _is_valid_bbox(reg.get("bubble_bbox"))) else reg["bbox"]
-        raw_im = Image.open(pinfo["raw_path"]).convert("RGB")
+        raw_src = _resolve_raw_image(manifest, work_dir, pid)
+        if raw_src is None:
+            raise SystemExit(f"Raw image not found for page {pid} (checked raw_stage and source_dir).")
+        raw_im = Image.open(raw_src).convert("RGB")
         clean = out_dir / "effective_clean" / f"{pid}.png" if out_dir is not None else None
-        cln_im = Image.open(clean if clean is not None and clean.is_file() else pinfo["clean_path"]).convert("RGB")
+        cln_path = clean if (clean is not None and clean.is_file()) else Path(pinfo["clean_path"])
+        cln_im = Image.open(cln_path).convert("RGB") if cln_path.is_file() else raw_im
         col_i = 0
         canvas.paste(crop_fit(raw_im, crop_bb), (pad + col_i * (tile_w + 10), oy + hdr_h))
         col_i += 1
@@ -1615,16 +1827,21 @@ def _dir_size_bytes(path: Path) -> int:
 
 
 def cmd_finalize(args: argparse.Namespace) -> None:
-    """Publish ONLY final localized images into `<final_dir>` (default `熟肉`) and clean up intermediate images."""
+    """Publish ONLY final localized images into `<final_dir>` (default `熟肉`), merge partial-page
+    QA & metadata into full-volume records, keep `overlays/`, and clean up intermediate images."""
+    from qa_engine import build_agent_qa_summary, merge_qa_reports
+
     work_dir = Path(args.work).resolve()
     manifest_path = work_dir / "project_manifest.json"
+    manifest_data: Optional[Dict[str, Any]] = None
     source_dir: Optional[Path] = None
     if manifest_path.is_file():
         try:
-            m = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-            if m.get("source_dir"):
-                source_dir = Path(m["source_dir"]).resolve()
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            if manifest_data.get("source_dir"):
+                source_dir = Path(manifest_data["source_dir"]).resolve()
         except Exception:
+            manifest_data = None
             source_dir = None
 
     if args.output:
@@ -1634,12 +1851,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
     else:
         render_out = work_dir
 
-    if args.final_dir:
-        final_dir = Path(args.final_dir).resolve()
-    elif source_dir is not None and source_dir.name.lower() in ("生肉", "raw", "raws"):
-        final_dir = (source_dir.parent / "熟肉").resolve()
-    else:
-        final_dir = (work_dir.parent / "熟肉").resolve()
+    final_dir = resolve_final_dir(work_dir, manifest_data, args.final_dir or None)
 
     if source_dir is not None and final_dir == source_dir:
         raise SystemExit(f"Refusing to publish into raw source directory: {final_dir}")
@@ -1662,40 +1874,181 @@ def cmd_finalize(args: argparse.Namespace) -> None:
 
     final_dir.mkdir(parents=True, exist_ok=True)
     published: List[Dict[str, str]] = []
+    published_page_ids: List[str] = []
     for img in src_imgs:
         dst = final_dir / img.name
         if img.resolve() != dst.resolve():
             shutil.copy2(img, dst)
-        posix_path = str(dst).replace("\\", "/")
-        uri = f"file:///{posix_path.lstrip('/')}"
+        published_page_ids.append(img.stem)
         published.append({
             "page": img.stem,
             "path": str(dst),
-            "markdown_link": f"[{dst.name}]({uri})",
+            "markdown_link": _file_markdown_link(dst),
         })
 
-    # Keep lightweight JSON metadata inside work_dir before cleaning render_out
+    # P0-2: Merge lightweight per-page JSON metadata into full-volume records inside work_dir
+    valid_pages: Optional[set[str]] = (
+        set(manifest_data["pages"].keys()) if (manifest_data and isinstance(manifest_data.get("pages"), dict)) else None
+    )
+    updated_filter: Optional[List[str]] = published_page_ids if args.pages else None
+    merged_metadata: List[str] = []
+    merged_layout_meta: Dict[str, Any] = {}
+    volume_qa_summary_brief: Optional[Dict[str, Any]] = None
+
     if render_out != work_dir and work_dir.is_dir():
-        for jname in ("qa_summary.json", "qa_report.json", "active_gt.json", "layout_meta.json"):
-            src_j = render_out / jname
-            dst_j = work_dir / jname
-            if src_j.is_file():
-                if jname == "qa_summary.json" and dst_j.is_file():
-                    try:
-                        prev_q = json.loads(dst_j.read_text(encoding="utf-8-sig"))
-                        new_q = json.loads(src_j.read_text(encoding="utf-8-sig"))
-                        if "visual_review" in prev_q and "visual_review" not in new_q:
-                            new_q["visual_review"] = prev_q["visual_review"]
-                            dst_j.write_text(json.dumps(new_q, ensure_ascii=False, indent=2), encoding="utf-8")
-                            continue
-                    except Exception:
-                        pass
-                shutil.copy2(src_j, dst_j)
+        # 1. layout_meta.json (dict: page_id -> meta)
+        src_lm = render_out / "layout_meta.json"
+        dst_lm = work_dir / "layout_meta.json"
+        if src_lm.is_file():
+            new_lm = json.loads(src_lm.read_text(encoding="utf-8-sig"))
+            if dst_lm.is_file():
+                try:
+                    prev_lm = json.loads(dst_lm.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    prev_lm = {}
+                merged_lm = {k: v for k, v in prev_lm.items() if valid_pages is None or k in valid_pages}
+                update_keys = set(updated_filter) if updated_filter is not None else set(new_lm.keys())
+                for pid in update_keys:
+                    if pid in new_lm:
+                        merged_lm[pid] = new_lm[pid]
+                merged_lm = {k: merged_lm[k] for k in sorted(merged_lm.keys(), key=natural_key)}
+                dst_lm.write_text(json.dumps(merged_lm, ensure_ascii=False, indent=2), encoding="utf-8")
+                merged_layout_meta = merged_lm
+                merged_metadata.append("layout_meta.json")
+            else:
+                shutil.copy2(src_lm, dst_lm)
+                merged_layout_meta = new_lm
+        elif dst_lm.is_file():
+            try:
+                merged_layout_meta = json.loads(dst_lm.read_text(encoding="utf-8-sig"))
+            except Exception:
+                merged_layout_meta = {}
+
+        # 2. active_gt.json ({"pages": {page_id: {"regions": [...]}}})
+        src_gt = render_out / "active_gt.json"
+        dst_gt = work_dir / "active_gt.json"
+        if src_gt.is_file():
+            new_gt = json.loads(src_gt.read_text(encoding="utf-8-sig"))
+            if dst_gt.is_file():
+                try:
+                    prev_gt = json.loads(dst_gt.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    prev_gt = {"pages": {}}
+                prev_pages = prev_gt.get("pages", {})
+                new_pages = new_gt.get("pages", {})
+                merged_gt_pages = {k: v for k, v in prev_pages.items() if valid_pages is None or k in valid_pages}
+                update_keys = set(updated_filter) if updated_filter is not None else set(new_pages.keys())
+                for pid in update_keys:
+                    if pid in new_pages:
+                        merged_gt_pages[pid] = new_pages[pid]
+                    elif isinstance(merged_layout_meta.get(pid), dict) and merged_layout_meta[pid].get("locked"):
+                        merged_gt_pages.pop(pid, None)
+                ordered_gt = {k: merged_gt_pages[k] for k in sorted(merged_gt_pages.keys(), key=natural_key)}
+                dst_gt.write_text(json.dumps({"pages": ordered_gt}, ensure_ascii=False, indent=2), encoding="utf-8")
+                merged_metadata.append("active_gt.json")
+            else:
+                shutil.copy2(src_gt, dst_gt)
+
+        # 3. qa_report.json & qa_summary.json (merge per-page + recompute full-volume metrics!)
+        src_qr = render_out / "qa_report.json"
+        dst_qr = work_dir / "qa_report.json"
+        src_qs = render_out / "qa_summary.json"
+        dst_qs = work_dir / "qa_summary.json"
+        prev_visual_review = None
+        if dst_qs.is_file():
+            try:
+                prev_qs_data = json.loads(dst_qs.read_text(encoding="utf-8-sig"))
+                prev_visual_review = prev_qs_data.get("visual_review")
+            except Exception:
+                prev_visual_review = None
+
+        if src_qr.is_file():
+            new_qr = json.loads(src_qr.read_text(encoding="utf-8-sig"))
+            should_merge_qa = dst_qr.is_file()
+            if should_merge_qa:
+                try:
+                    prev_qr = json.loads(dst_qr.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    prev_qr = {}
+                prev_pids = set(prev_qr.get("pages", {}).keys())
+                if valid_pages is not None:
+                    prev_pids &= valid_pages
+                new_pids = set(new_qr.get("pages", {}).keys())
+                if updated_filter is not None or (prev_pids - new_pids):
+                    merged_qr = merge_qa_reports(
+                        prev_qr,
+                        new_qr,
+                        updated_pages=updated_filter,
+                        valid_pages=valid_pages,
+                    )
+                    dst_qr.write_text(json.dumps(merged_qr, ensure_ascii=False, indent=2), encoding="utf-8")
+                    merged_metadata.append("qa_report.json")
+
+                    merged_qs = build_agent_qa_summary(merged_qr)
+                    all_cleanup_rev = [
+                        item
+                        for pid, meta in merged_layout_meta.items()
+                        if isinstance(meta, dict) and not meta.get("locked")
+                        for item in meta.get("cleanup_review", [])
+                    ]
+                    merged_qs["cleanup_review_count"] = len(all_cleanup_rev)
+                    merged_qs["cleanup_review"] = all_cleanup_rev
+                    if all_cleanup_rev:
+                        merged_qs["verdict"] = "NEEDS_REWORK"
+                    if prev_visual_review is not None:
+                        merged_qs["visual_review"] = prev_visual_review
+                    dst_qs.write_text(json.dumps(merged_qs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    merged_metadata.append("qa_summary.json")
+                    volume_qa_summary_brief = {
+                        "verdict": merged_qs["verdict"],
+                        "total_score": merged_qs["total_score"],
+                        "pages_evaluated": merged_qs["pages_evaluated"],
+                        "bubbles_evaluated": merged_qs["bubbles_evaluated"],
+                        "bubble_pass_rate_pct": merged_qs["bubble_pass_rate_pct"],
+                        "page_zero_touch_rate_pct": merged_qs["page_zero_touch_rate_pct"],
+                        "hard_fail_count": merged_qs["hard_fail_count"],
+                        "fail_count": merged_qs["fail_count"],
+                        "cleanup_review_count": merged_qs["cleanup_review_count"],
+                    }
+                else:
+                    shutil.copy2(src_qr, dst_qr)
+                    if src_qs.is_file():
+                        new_qs = json.loads(src_qs.read_text(encoding="utf-8-sig"))
+                        if prev_visual_review is not None and "visual_review" not in new_qs:
+                            new_qs["visual_review"] = prev_visual_review
+                        dst_qs.write_text(json.dumps(new_qs, ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                shutil.copy2(src_qr, dst_qr)
+                if src_qs.is_file():
+                    new_qs = json.loads(src_qs.read_text(encoding="utf-8-sig"))
+                    if prev_visual_review is not None and "visual_review" not in new_qs:
+                        new_qs["visual_review"] = prev_visual_review
+                    dst_qs.write_text(json.dumps(new_qs, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif src_qs.is_file() and not dst_qs.is_file():
+            shutil.copy2(src_qs, dst_qs)
+
+    # P0-3: Stamp finalized_at & engine provenance into persistent `<work>/render_state.json`
+    fin_now = utc_now_iso()
+    state_updates: Dict[str, Dict[str, Any]] = {}
+    for pid in published_page_ids:
+        upd: Dict[str, Any] = {"finalized_at": fin_now}
+        lm_p = merged_layout_meta.get(pid) if isinstance(merged_layout_meta.get(pid), dict) else {}
+        if lm_p.get("engine_version"):
+            upd["engine_version"] = lm_p["engine_version"]
+        if "locked" in lm_p:
+            upd["locked"] = bool(lm_p["locked"])
+        if "applied_overlays" in lm_p:
+            upd["applied_overlays"] = list(lm_p["applied_overlays"])
+        if "conjoined_lobes" in lm_p:
+            upd["conjoined_lobes"] = int(lm_p["conjoined_lobes"])
+        state_updates[pid] = upd
+    if state_updates and work_dir.is_dir():
+        update_render_state(work_dir, state_updates, valid_pages=valid_pages)
 
     cleaned_bytes = 0
     cleaned_paths: List[str] = []
     if not args.no_cleanup:
-        protected_roots = {final_dir}
+        protected_roots = {final_dir, overlays_asset_dir(work_dir).resolve()}
         if source_dir is not None:
             protected_roots.add(source_dir)
 
@@ -1763,24 +2116,678 @@ def cmd_finalize(args: argparse.Namespace) -> None:
     preserved_meta = sorted(
         f.name for f in work_dir.iterdir() if f.is_file() and f.suffix.lower() in (".json", ".md", ".txt")
     ) if work_dir.is_dir() else []
+    overlays_count = len(load_overlays(work_dir).get("overlays", []))
 
-    emit_json({
+    out_payload: Dict[str, Any] = {
         "status": "ok",
         "command": "finalize",
+        "engine_version": ENGINE_VERSION,
         "final_dir": str(final_dir),
         "work_dir": str(work_dir),
         "published_count": len(published),
         "published_files": published,
+        "merged_metadata": merged_metadata,
+        "preserved_overlays_count": overlays_count,
         "cleanup_performed": not args.no_cleanup,
         "keep_text_layers": bool(args.keep_text_layers),
         "cleaned_mb": round(cleaned_bytes / (1024.0 * 1024.0), 2),
         "cleaned_count": len(cleaned_paths),
         "preserved_metadata": preserved_meta,
-    })
+    }
+    if volume_qa_summary_brief is not None:
+        out_payload["volume_qa_summary"] = volume_qa_summary_brief
+    emit_json(out_payload)
+
+
+def cmd_overlay(args: argparse.Namespace) -> None:
+    """Manage persistent page locks, patch overlays, and parametric text boxes in `<work>/overlays.json`."""
+    import numpy as np
+    from PIL import Image
+    from redraw_engine import parse_bbox_arg
+
+    work_dir = Path(args.work).resolve()
+    manifest_path = work_dir / "project_manifest.json"
+    manifest: Optional[Dict[str, Any]] = None
+    avail_pages: Optional[List[str]] = None
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            avail_pages = list(manifest.get("pages", {}).keys())
+        except Exception:
+            manifest = None
+
+    action = args.overlay_action
+    if action == "list":
+        data = load_overlays(work_dir)
+        entries = list(data.get("overlays", []))
+        if args.page:
+            pid = normalize_page_id(args.page, avail_pages)
+            entries = [e for e in entries if str(e.get("page")) == pid]
+        if not args.include_disabled:
+            entries = [e for e in entries if e.get("enabled", True) is not False]
+        emit_json({
+            "status": "ok",
+            "command": "overlay",
+            "action": "list",
+            "overlays_json": str(overlays_json_path(work_dir)),
+            "count": len(entries),
+            "overlays": entries,
+        })
+        return
+
+    if action == "lock":
+        pages_list = (
+            parse_page_filter(args.pages, avail_pages)
+            if avail_pages
+            else [tok for chunk in (args.pages or []) for tok in re.split(r"[,\s]+", str(chunk).strip()) if tok]
+        )
+        if not pages_list:
+            raise SystemExit(f"No matching pages for --pages={args.pages}")
+        if args.source_path and len(pages_list) > 1:
+            raise SystemExit("--source-path can only be used when locking a single page.")
+        locked_entries = []
+        for pid in pages_list:
+            oid = sanitize_overlay_id(args.id or f"lock_{pid}")
+            entry: Dict[str, Any] = {
+                "id": oid,
+                "page": pid,
+                "kind": "locked_page",
+                "locked": True,
+                "enabled": True,
+                "source": "path" if args.source_path else "final",
+                "source_path": str(Path(args.source_path).resolve()) if args.source_path else None,
+                "z_order": 0,
+            }
+            if args.note:
+                entry["note"] = args.note
+            locked_entries.append(upsert_overlay(work_dir, entry))
+        emit_json({
+            "status": "ok",
+            "command": "overlay",
+            "action": "lock",
+            "locked_pages": pages_list,
+            "overlays": locked_entries,
+            "overlays_json": str(overlays_json_path(work_dir)),
+        })
+        return
+
+    if action == "unlock":
+        if args.all:
+            removed = remove_overlays(work_dir, kind="locked_page")
+        else:
+            pages_list = (
+                parse_page_filter(args.pages, avail_pages)
+                if avail_pages
+                else [tok for chunk in (args.pages or []) for tok in re.split(r"[,\s]+", str(chunk).strip()) if tok]
+            )
+            if not pages_list:
+                raise SystemExit("Provide --pages or --all to unlock.")
+            removed = []
+            for pid in pages_list:
+                removed.extend(remove_overlays(work_dir, page=pid, kind="locked_page"))
+        emit_json({
+            "status": "ok",
+            "command": "overlay",
+            "action": "unlock",
+            "removed_count": len(removed),
+            "unlocked_pages": sorted({str(r["page"]) for r in removed}, key=natural_key),
+        })
+        return
+
+    if action == "add":
+        pid = normalize_page_id(args.page, avail_pages)
+        bbox = parse_bbox_arg(args.bbox)
+        kind = args.kind
+        oid = sanitize_overlay_id(args.id or f"{kind}_{pid}_{bbox[0]}_{bbox[1]}")
+
+        if kind == "patch":
+            final_dir = resolve_final_dir(work_dir, manifest, args.final_dir or None)
+            patch_rel: Optional[str] = None
+            source_mode = "manual"
+            if args.from_final:
+                src_final = None
+                for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                    cand = final_dir / f"{pid}{ext}"
+                    if cand.is_file():
+                        src_final = cand
+                        break
+                if src_final is None:
+                    raise SystemExit(f"Final image for page {pid} not found in {final_dir} (needed by --from-final).")
+                with Image.open(src_final) as fim:
+                    crop = fim.convert("RGB").crop(tuple(bbox))
+                adir = overlays_asset_dir(work_dir)
+                adir.mkdir(parents=True, exist_ok=True)
+                fname = f"{pid}_{oid}.png"
+                crop.save(adir / fname)
+                patch_rel = f"{OVERLAYS_ASSET_DIR}/{fname}"
+                source_mode = "final_snapshot"
+            elif args.image:
+                src_img = Path(args.image).resolve()
+                if not src_img.is_file():
+                    raise SystemExit(f"Patch image not found: {src_img}")
+                fname = f"{pid}_{oid}{src_img.suffix.lower() or '.png'}"
+                patch_rel = store_overlay_asset(work_dir, src_img, fname)
+            else:
+                raise SystemExit("For --kind patch, provide either --image <path> or --from-final.")
+
+            mask_rel: Optional[str] = None
+            if args.mask:
+                m_src = Path(args.mask).resolve()
+                if not m_src.is_file():
+                    raise SystemExit(f"Mask image not found: {m_src}")
+                mask_rel = store_overlay_asset(work_dir, m_src, f"{pid}_{oid}_mask.png")
+
+            entry = {
+                "id": oid,
+                "page": pid,
+                "kind": "patch",
+                "bbox": bbox,
+                "patch_path": patch_rel,
+                "mask_path": mask_rel,
+                "feather_px": max(0, int(args.feather)),
+                "opacity": float(args.opacity),
+                "z_order": int(args.z_order),
+                "locked": True,
+                "enabled": True,
+                "source_mode": source_mode,
+            }
+            if args.note:
+                entry["note"] = args.note
+            saved = upsert_overlay(work_dir, entry)
+        elif kind == "text_box":
+            if not args.text:
+                raise SystemExit("For --kind text_box, --text is required.")
+            entry = {
+                "id": oid,
+                "page": pid,
+                "kind": "text_box",
+                "bbox": bbox,
+                "text": str(args.text).replace("\\n", "\n"),
+                "direction": args.direction,
+                "style": args.style,
+                "font_size": args.font_size,
+                "ink_color": list(parse_color(args.ink_color, (20, 20, 20)) or (20, 20, 20)),
+                "bg_color": list(parse_color(args.bg_color, None)) if parse_color(args.bg_color, None) is not None else None,
+                "border_color": list(parse_color(args.border_color, None)) if parse_color(args.border_color, None) is not None else None,
+                "border_width": max(0, int(args.border_width)),
+                "stroke_color": list(parse_color(args.stroke_color, None)) if parse_color(args.stroke_color, None) is not None else None,
+                "stroke_width": max(0, int(args.stroke_width)),
+                "padding": max(0, int(args.padding)),
+                "align": args.align,
+                "z_order": int(args.z_order),
+                "locked": True,
+                "enabled": True,
+            }
+            if args.note:
+                entry["note"] = args.note
+            saved = upsert_overlay(work_dir, entry)
+        else:
+            raise SystemExit(f"Unsupported --kind: {kind!r}. Use 'patch' or 'text_box' (use `overlay lock` for full-page locks).")
+
+        emit_json({
+            "status": "ok",
+            "command": "overlay",
+            "action": "add",
+            "overlay": saved,
+            "overlays_json": str(overlays_json_path(work_dir)),
+        })
+        return
+
+    if action == "remove":
+        if not args.id and not args.page:
+            raise SystemExit("Provide --id <overlay_id> and/or --page <page_id>.")
+        pid = normalize_page_id(args.page, avail_pages) if args.page else None
+        removed = remove_overlays(
+            work_dir,
+            overlay_id=args.id,
+            page=pid,
+            delete_files=bool(args.delete_files),
+        )
+        emit_json({
+            "status": "ok",
+            "command": "overlay",
+            "action": "remove",
+            "removed_count": len(removed),
+            "removed_ids": [r.get("id") for r in removed],
+        })
+        return
+
+    if action == "apply":
+        out_dir = Path(args.output).resolve()
+        final_src = (out_dir / "final") if (out_dir / "final").is_dir() else out_dir
+        if not final_src.is_dir():
+            raise SystemExit(f"Target image directory not found: {final_src}")
+        imgs = sorted(
+            [p for p in final_src.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
+            key=lambda p: natural_key(p.name),
+        )
+        if args.pages:
+            wanted = set(parse_page_filter(args.pages, [p.stem for p in imgs]))
+            imgs = [p for p in imgs if p.stem in wanted]
+        ov_data = load_overlays(work_dir)
+        fonts_map = default_fonts()
+        delivery_final_dir = resolve_final_dir(work_dir, manifest, args.final_dir or None)
+        applied_map: Dict[str, List[str]] = {}
+        for img_p in imgs:
+            pid = img_p.stem
+            with Image.open(img_p) as im:
+                rgb = np.array(im.convert("RGB"))
+            comp, applied_ids = apply_page_overlays(
+                rgb, pid, work_dir, overlays_data=ov_data, fonts=fonts_map, final_dir=delivery_final_dir
+            )
+            if applied_ids:
+                Image.fromarray(comp).save(img_p)
+                applied_map[pid] = applied_ids
+        emit_json({
+            "status": "ok",
+            "command": "overlay",
+            "action": "apply",
+            "target_dir": str(final_src),
+            "pages_updated": sorted(applied_map.keys(), key=natural_key),
+            "overlays_applied": applied_map,
+        })
+        return
+
+
+def cmd_scan(args: argparse.Namespace) -> None:
+    """Fast volume pre-scan for conjoined bubbles (`--conjoined`), outdated engine versions (`--outdated`),
+    and registered manual overlays (`--overlays`)."""
+    import numpy as np
+    from PIL import Image
+    from qa_engine import split_conjoined_bubble_masks
+
+    t0 = time.perf_counter()
+    work_dir = Path(args.work).resolve()
+    manifest = _load_project_manifest(work_dir, require_text_masks=False)
+    all_pages = sorted(manifest["pages"].keys(), key=natural_key)
+    target_pages = parse_page_filter(args.pages, all_pages) if args.pages else list(all_pages)
+    if not target_pages:
+        raise SystemExit(f"No matching pages for --pages={args.pages}")
+
+    overlays_data = load_overlays(work_dir)
+    locked_set = get_locked_pages(overlays_data)
+    render_state = load_render_state(work_dir)
+
+    layout_meta: Dict[str, Any] = {}
+    for lm_cand in (work_dir / "layout_meta.json", work_dir / "render_out" / "layout_meta.json"):
+        if lm_cand.is_file():
+            try:
+                layout_meta = json.loads(lm_cand.read_text(encoding="utf-8-sig"))
+                break
+            except Exception:
+                pass
+
+    trans_pages: Dict[str, List[Dict[str, Any]]] = {}
+    trans_path = Path(args.translations).resolve() if args.translations else (work_dir / "translations.json")
+    if trans_path.is_file():
+        try:
+            trans_pages = _normalize_trans_payload(json.loads(trans_path.read_text(encoding="utf-8-sig")))
+        except Exception:
+            trans_pages = {}
+
+    check_conjoined = bool(args.conjoined)
+    check_outdated = bool(args.outdated or args.below_version)
+    check_overlays = bool(args.overlays)
+    check_locked_only = bool(args.locked_only)
+    target_version = str(args.below_version or ENGINE_VERSION)
+
+    conjoined_map: Dict[str, Dict[str, Any]] = {}
+    mangalens_ran_count = 0
+    if check_conjoined:
+        existing_mask_dir = work_dir / "bubble_masks"
+        missing_raws: List[Path] = []
+        mask_paths: Dict[str, Path] = {}
+        for pid in target_pages:
+            m_existing = existing_mask_dir / f"{pid}_bubbles.png"
+            if m_existing.is_file():
+                mask_paths[pid] = m_existing
+            else:
+                raw_p = _resolve_raw_image(manifest, work_dir, pid)
+                if raw_p is None:
+                    raise SystemExit(
+                        f"Cannot scan page {pid} for conjoined bubbles: neither {m_existing} nor raw image found."
+                    )
+                missing_raws.append(raw_p)
+
+        def _analyze_masks(resolved_masks: Dict[str, Path]) -> None:
+            for pid in target_pages:
+                mp = resolved_masks.get(pid)
+                if not mp or not mp.is_file():
+                    conjoined_map[pid] = {"lobes": 0, "region_ids": []}
+                    continue
+                pinfo = manifest["pages"][pid]
+                if pid in trans_pages:
+                    regs, _, _ = _select_render_regions(pinfo["regions"], trans_pages[pid])
+                else:
+                    regs = list(pinfo["regions"])
+                with Image.open(mp) as mim:
+                    bmask = np.array(mim.convert("L"))
+                split_m = split_conjoined_bubble_masks(bmask, regs)
+                lobe_ids = [int(regs[ri]["id"]) for ri in sorted(split_m.keys())]
+                conjoined_map[pid] = {"lobes": len(split_m), "region_ids": lobe_ids}
+
+        if missing_raws:
+            mangalens_ran_count = len(missing_raws)
+            rt = resolve_runtime_config({
+                "backend": args.backend or manifest.get("backend", "mtu"),
+                "mtu_dir": args.mtu_dir or manifest.get("mtu_dir"),
+                "mtu_python": manifest.get("mtu_python"),
+            })
+            backend = _get_visual_backend(rt)
+            if args.save_masks:
+                new_masks = backend.segment_bubbles_batch(missing_raws, existing_mask_dir)
+                mask_paths.update(new_masks)
+                _analyze_masks(mask_paths)
+            else:
+                with TemporaryDirectory(prefix="scan_masks_", dir=work_dir) as tmp_m:
+                    new_masks = backend.segment_bubbles_batch(missing_raws, Path(tmp_m))
+                    mask_paths.update(new_masks)
+                    _analyze_masks(mask_paths)
+        else:
+            _analyze_masks(mask_paths)
+
+    version_summary: Dict[str, int] = {}
+    matched_details: List[Dict[str, Any]] = []
+    any_filter = check_conjoined or check_outdated or check_overlays or check_locked_only
+
+    for pid in target_pages:
+        p_ver = get_page_engine_version(pid, render_state, layout_meta)
+        ver_label = p_ver or "legacy(<3.2.0)"
+        version_summary[ver_label] = version_summary.get(ver_label, 0) + 1
+        p_locked = pid in locked_set
+        p_outdated = (not p_locked) and is_outdated(p_ver, target_version)
+        p_ovs = [str(e.get("id")) for e in get_page_overlays(overlays_data, pid, include_disabled=False)]
+        cj = conjoined_map.get(pid, {"lobes": 0, "region_ids": []})
+
+        keep = True
+        if check_conjoined and cj["lobes"] == 0:
+            keep = False
+        if check_outdated and not p_outdated:
+            keep = False
+        if check_overlays and not p_ovs:
+            keep = False
+        if check_locked_only and not p_locked:
+            keep = False
+
+        if any_filter and keep:
+            item: Dict[str, Any] = {
+                "page": pid,
+                "engine_version": ver_label,
+                "outdated": p_outdated,
+                "locked": p_locked,
+            }
+            if p_ovs:
+                item["overlay_ids"] = p_ovs
+            if check_conjoined:
+                item["conjoined_lobes"] = cj["lobes"]
+                item["conjoined_region_ids"] = cj["region_ids"]
+            matched_details.append(item)
+
+    matched_pages = [d["page"] for d in matched_details]
+    locked_in_match = [d["page"] for d in matched_details if d["locked"]]
+    actionable_pages = matched_pages if args.include_locked else [d["page"] for d in matched_details if not d["locked"]]
+
+    out: Dict[str, Any] = {
+        "status": "ok",
+        "command": "scan",
+        "current_engine_version": ENGINE_VERSION,
+        "target_version": target_version,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "total_pages_scanned": len(target_pages),
+        "version_summary": version_summary,
+        "locked_pages_total": sorted(locked_set, key=natural_key),
+        "overlays_total": len(overlays_data.get("overlays", [])),
+        "filters": {
+            "conjoined": check_conjoined,
+            "outdated": check_outdated,
+            "overlays": check_overlays,
+            "locked_only": check_locked_only,
+        },
+    }
+    if check_conjoined:
+        out["mangalens_scanned_pages"] = mangalens_ran_count
+        out["total_conjoined_lobes"] = sum(d.get("conjoined_lobes", 0) for d in matched_details)
+    if any_filter:
+        out["matched_count"] = len(matched_pages)
+        out["matched_pages"] = matched_pages
+        out["matched_pages_csv"] = ",".join(matched_pages)
+        out["locked_skipped_pages"] = locked_in_match
+        out["actionable_count"] = len(actionable_pages)
+        out["actionable_pages"] = actionable_pages
+        out["actionable_pages_csv"] = ",".join(actionable_pages)
+        out["details"] = matched_details
+    emit_json(out)
+
+
+def cmd_redraw(args: argparse.Namespace) -> None:
+    """Localized diffusion redraw for signs, phone screens, blackboards, notebooks, etc. (P1-5)."""
+    from PIL import Image
+    from redraw_engine import (
+        DEFAULT_GEMINI_REDRAW_MODEL,
+        DEFAULT_OPENAI_REDRAW_MODEL,
+        compute_padded_bbox,
+        export_redraw_crop,
+        extract_and_register_redraw_patch,
+        find_overlapping_manifest_regions,
+        parse_bbox_arg,
+        run_diffusion_redraw,
+    )
+
+    t0 = time.perf_counter()
+    work_dir = Path(args.work).resolve()
+    manifest_path = work_dir / "project_manifest.json"
+    manifest: Optional[Dict[str, Any]] = None
+    avail_pages: Optional[List[str]] = None
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            avail_pages = list(manifest.get("pages", {}).keys())
+        except Exception:
+            manifest = None
+
+    crop_meta: Dict[str, Any] = {}
+    if args.crop_meta:
+        cm_path = Path(args.crop_meta).resolve()
+        if not cm_path.is_file():
+            raise SystemExit(f"Crop metadata file not found: {cm_path}")
+        crop_meta = json.loads(cm_path.read_text(encoding="utf-8-sig"))
+
+    raw_page = args.page or crop_meta.get("page")
+    if not raw_page:
+        raise SystemExit("--page is required (or pass --crop-meta from a prior `--export-crop`).")
+    pid = normalize_page_id(str(raw_page), avail_pages)
+
+    if args.bbox:
+        bbox = parse_bbox_arg(args.bbox)
+    elif crop_meta.get("bbox"):
+        bbox = [int(v) for v in crop_meta["bbox"]]
+    else:
+        raise SystemExit("--bbox x1,y1,x2,y2 is required (or pass --crop-meta).")
+
+    pad = int(args.pad) if args.pad is not None else int(crop_meta.get("pad", 48))
+    custom_mask = Path(args.mask).resolve() if args.mask else None
+    if custom_mask is not None and not custom_mask.is_file():
+        raise SystemExit(f"Custom mask not found: {custom_mask}")
+
+    # Resolve source page image (raw by default so diffusion sees original strokes & perspective)
+    delivery_final_dir = resolve_final_dir(work_dir, manifest, args.final_dir or None)
+    render_final_img = work_dir / "render_out" / "final" / f"{pid}.png"
+
+    def _resolve_source_image() -> Path:
+        if args.source_image:
+            sp = Path(args.source_image).resolve()
+            if not sp.is_file():
+                raise SystemExit(f"Source image not found: {sp}")
+            return sp
+        src_kind = str(args.source or "raw").lower()
+        if src_kind == "final":
+            for cand in (render_final_img, delivery_final_dir / f"{pid}.png", delivery_final_dir / f"{pid}.jpg"):
+                if cand.is_file():
+                    return cand.resolve()
+        elif src_kind == "clean":
+            for cand in (work_dir / "render_out" / "effective_clean" / f"{pid}.png", work_dir / "clean" / f"{pid}.png"):
+                if cand.is_file():
+                    return cand.resolve()
+        if manifest is not None:
+            rp = _resolve_raw_image(manifest, work_dir, pid)
+            if rp is not None:
+                return rp
+        if crop_meta.get("source_image") and Path(crop_meta["source_image"]).is_file():
+            return Path(crop_meta["source_image"]).resolve()
+        raise SystemExit(f"Source image for page {pid} (source={src_kind}) not found. Pass --source-image <path>.")
+
+    manifest_page = manifest["pages"].get(pid) if (manifest and isinstance(manifest.get("pages"), dict)) else None
+    overlapping_ids = find_overlapping_manifest_regions(manifest_page, bbox)
+
+    # Mode 2a: Export padded crop + mask + metadata for an Agent's native diffusion tool
+    if args.export_crop:
+        src_img = _resolve_source_image()
+        meta = export_redraw_crop(
+            source_image=src_img,
+            page_id=pid,
+            bbox=bbox,
+            out_crop_path=Path(args.export_crop),
+            pad=pad,
+            custom_mask_path=custom_mask,
+        )
+        emit_json({
+            "status": "ok",
+            "command": "redraw",
+            "mode": "export_crop",
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "page": pid,
+            "bbox": meta["bbox"],
+            "padded_bbox": meta["padded_bbox"],
+            "crop_path": meta["crop_path"],
+            "mask_path": meta["mask_path"],
+            "meta_path": meta["meta_path"],
+            "overlapping_region_ids": overlapping_ids,
+            "next_step": (
+                f"Generate localized redraw with your diffusion tool from `{meta['crop_path']}`, then run: "
+                f"`manga-loc redraw -w \"{work_dir}\" --crop-meta \"{meta['meta_path']}\" --apply-image <generated.png>`"
+            ),
+        })
+        return
+
+    # Determine optional target image to immediately composite the new patch onto
+    apply_target: Optional[Path] = None
+    if not args.no_apply:
+        if args.apply_to:
+            at = Path(args.apply_to).resolve()
+            if at.is_file():
+                apply_target = at
+            elif (at / "final" / f"{pid}.png").is_file():
+                apply_target = (at / "final" / f"{pid}.png").resolve()
+            elif (at / f"{pid}.png").is_file():
+                apply_target = (at / f"{pid}.png").resolve()
+        elif render_final_img.is_file():
+            apply_target = render_final_img.resolve()
+
+    # Mode 2b: Apply & register an image already generated by an Agent's built-in diffusion tool
+    if args.apply_image:
+        gen_path = Path(args.apply_image).resolve()
+        if not gen_path.is_file():
+            raise SystemExit(f"Generated image not found: {gen_path}")
+        if crop_meta.get("padded_bbox") and crop_meta.get("source_size") and not args.bbox:
+            clamped_bb = [int(v) for v in crop_meta["bbox"]]
+            padded_bb = [int(v) for v in crop_meta["padded_bbox"]]
+            page_sz = (int(crop_meta["source_size"][0]), int(crop_meta["source_size"][1]))
+        else:
+            src_img = _resolve_source_image()
+            with Image.open(src_img) as sim:
+                page_sz = sim.size
+            clamped_bb, padded_bb = compute_padded_bbox(bbox, page_sz[0], page_sz[1], pad=pad)
+
+        with Image.open(gen_path) as gim:
+            res = extract_and_register_redraw_patch(
+                work_dir=work_dir,
+                page_id=pid,
+                bbox=clamped_bb,
+                padded_bbox=padded_bb,
+                generated_image=gim,
+                overlay_id=args.id,
+                input_is_bbox=bool(args.input_is_bbox),
+                custom_mask_path=custom_mask,
+                page_size=page_sz,
+                feather_px=args.feather,
+                opacity=args.opacity,
+                z_order=args.z_order,
+                prompt=args.prompt,
+                model=args.model or "agent_diffusion",
+                note=args.note,
+                apply_target_image=apply_target,
+            )
+        out_res: Dict[str, Any] = {
+            "status": "ok",
+            "command": "redraw",
+            "mode": "apply_image",
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "page": pid,
+            "bbox": clamped_bb,
+            "padded_bbox": padded_bb,
+            "overlay": res["overlay"],
+            "patch_path": res["patch_abs_path"],
+            "overlays_json": str(overlays_json_path(work_dir)),
+            "overlapping_region_ids": overlapping_ids,
+            "applied_to": res["applied_to"],
+        }
+        if res["applied_to"]:
+            out_res["applied_markdown_link"] = _file_markdown_link(Path(res["applied_to"]))
+        emit_json(out_res)
+        return
+
+    # Mode 1: Direct one-shot diffusion API call (Gemini Nano Banana / OpenAI / gemini-api CLI)
+    if not args.prompt:
+        raise SystemExit(
+            "Provide `--prompt \"...\"` for direct diffusion redraw, OR `--export-crop <out.png>` / `--apply-image <img.png>` for two-phase Agent-tool redraw."
+        )
+    src_img = _resolve_source_image()
+    try:
+        res = run_diffusion_redraw(
+            work_dir=work_dir,
+            source_image=src_img,
+            page_id=pid,
+            bbox=bbox,
+            prompt=args.prompt,
+            provider=args.provider,
+            model=args.model or (DEFAULT_OPENAI_REDRAW_MODEL if args.provider == "openai" else DEFAULT_GEMINI_REDRAW_MODEL),
+            api_key=args.api_key,
+            pad=pad,
+            custom_mask_path=custom_mask,
+            feather_px=args.feather,
+            opacity=args.opacity,
+            z_order=args.z_order,
+            overlay_id=args.id,
+            image_size=args.image_size,
+            note=args.note,
+            apply_target_image=apply_target,
+        )
+    except Exception as exc:
+        raise SystemExit(f"Diffusion redraw failed: {exc}") from exc
+
+    out_res = {
+        "status": "ok",
+        "command": "redraw",
+        "mode": "direct_api",
+        "provider": res["provider"],
+        "model": res["model"],
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "page": pid,
+        "bbox": res["bbox"],
+        "padded_bbox": res["padded_bbox"],
+        "overlay": res["overlay"],
+        "patch_path": res["patch_abs_path"],
+        "overlays_json": str(overlays_json_path(work_dir)),
+        "overlapping_region_ids": overlapping_ids,
+        "applied_to": res["applied_to"],
+    }
+    if res["applied_to"]:
+        out_res["applied_markdown_link"] = _file_markdown_link(Path(res["applied_to"]))
+    emit_json(out_res)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Autonomous Manga Localization CLI (BubbleFit-CJK v3.1)")
+    parser = argparse.ArgumentParser(description=f"Autonomous Manga Localization CLI ({SYSTEM_NAME})")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p0 = sub.add_parser("doctor", help="Inspect Python/GPU/backend/models/fonts readiness (JSON)")
@@ -1842,12 +2849,21 @@ def main() -> None:
     p3.add_argument("--glossary", default=None, help="Optional glossary JSON path for canonical_terms / pinned_lines checks")
     p3.add_argument("--strict-glossary", action="store_true", help="Treat canonical term mismatches as errors instead of warnings")
 
-    p4 = sub.add_parser("render", help="Render pages with BubbleFit-CJK v3.1 (supports incremental --pages)")
+    p4 = sub.add_parser("render", help=f"Render pages with {SYSTEM_NAME} (with overlay replay & overlap guard)")
     p4.add_argument("-w", "--work", required=True)
     p4.add_argument("-t", "--translations", required=True)
     p4.add_argument("-o", "--output", required=True)
     p4.add_argument("--pages", nargs="*", default=None, help="Optional page stems for fast incremental rework")
+    p4.add_argument("--final-dir", default="", help="Optional final delivery folder used to source locked pages")
     p4.add_argument("--no-sheets", action="store_true", help="Skip regenerating overview contact sheets")
+    p4.add_argument("--no-overlays", action="store_true", help="Disable loading/replaying `<work>/overlays.json`")
+    p4.add_argument("--ignore-locks", action="store_true", help="Re-render locked pages instead of skipping them")
+    p4.add_argument(
+        "--on-overlap",
+        default="shrink",
+        choices=["shrink", "error", "warn", "ignore"],
+        help="Render-time text overlap policy: auto-shrink (default), fail immediately, warn, or ignore",
+    )
 
     p5 = sub.add_parser("qa", help="Run 6-dim QA acceptance check + generate qa_summary.json & defect sheet")
     p5.add_argument("-w", "--work", required=True)
@@ -1860,13 +2876,112 @@ def main() -> None:
     p6.add_argument("--items", nargs="+", required=True, help="page:id pairs, e.g. 064:3,072:5")
     p6.add_argument("--out", required=True, help="Output PNG path")
 
-    p7 = sub.add_parser("finalize", help="Publish ONLY final images to <final_dir> (default 熟肉) and clean intermediate images")
+    p7 = sub.add_parser("finalize", help="Publish ONLY final images to <final_dir> (default 熟肉), merge QA metadata, and clean intermediate images")
     p7.add_argument("-w", "--work", required=True, help="Working directory containing intermediate artifacts")
     p7.add_argument("-o", "--output", default="", help="Render output directory (default: <work>/render_out or <work>)")
     p7.add_argument("--final-dir", default="", help="Target final delivery folder (default: sibling 熟肉)")
-    p7.add_argument("--pages", nargs="*", default=None, help="Optional page stems to publish (for incremental rework)")
+    p7.add_argument("--pages", nargs="*", default=None, help="Optional page stems to publish (merges full-volume QA/metadata automatically)")
     p7.add_argument("--keep-text-layers", action="store_true", help="Keep RGBA text_layers/ instead of cleaning them")
     p7.add_argument("--no-cleanup", action="store_true", help="Publish final images without deleting intermediate images yet")
+
+    p8 = sub.add_parser("scan", help="Pre-scan volume for conjoined bubbles, outdated engine versions, and overlays")
+    p8.add_argument("-w", "--work", required=True, help="Working directory containing project_manifest.json")
+    p8.add_argument("--conjoined", action="store_true", help="Detect conjoined multi-lobe bubble pages via MangaLens + Voronoi split")
+    p8.add_argument("--outdated", action="store_true", help="List pages rendered with an engine version older than current")
+    p8.add_argument("--below-version", default=None, help=f"Compare against an explicit version threshold (default: {ENGINE_VERSION})")
+    p8.add_argument("--overlays", action="store_true", help="List pages with registered overlays in overlays.json")
+    p8.add_argument("--locked-only", action="store_true", help="List locked pages only")
+    p8.add_argument("--include-locked", action="store_true", help="Include locked pages in `actionable_pages`")
+    p8.add_argument("--pages", nargs="*", default=None, help="Optional page subset to scan")
+    p8.add_argument("-t", "--translations", default=None, help="Optional translations.json to ignore skipped regions")
+    p8.add_argument("--save-masks", action="store_true", help="Persist scanned bubble masks into `<work>/bubble_masks` instead of discarding")
+    p8.add_argument("--backend", default=None, help="Vision backend override")
+    p8.add_argument("--mtu-dir", default=None, help="MTU directory override")
+
+    p9 = sub.add_parser("overlay", help="Manage persistent page locks, cropped patches, and parametric text boxes (`overlays.json`)")
+    ov_sub = p9.add_subparsers(dest="overlay_action", required=True)
+
+    ov_list = ov_sub.add_parser("list", help="List overlays registered in `<work>/overlays.json`")
+    ov_list.add_argument("-w", "--work", required=True)
+    ov_list.add_argument("--page", default=None, help="Filter by page stem")
+    ov_list.add_argument("--include-disabled", action="store_true")
+
+    ov_lock = ov_sub.add_parser("lock", help="Lock full page(s) so `render` skips overwriting them")
+    ov_lock.add_argument("-w", "--work", required=True)
+    ov_lock.add_argument("--pages", nargs="+", required=True, help="Page stems to lock (comma or space separated)")
+    ov_lock.add_argument("--source-path", default=None, help="Optional explicit image path for a single locked page")
+    ov_lock.add_argument("--id", default=None, help="Optional custom overlay id")
+    ov_lock.add_argument("--note", default="", help="Optional reason/note")
+
+    ov_unlock = ov_sub.add_parser("unlock", help="Unlock locked page(s)")
+    ov_unlock.add_argument("-w", "--work", required=True)
+    ov_unlock.add_argument("--pages", nargs="*", default=None, help="Page stems to unlock")
+    ov_unlock.add_argument("--all", action="store_true", help="Unlock all locked pages")
+
+    ov_add = ov_sub.add_parser("add", help="Register a `patch` or parametric `text_box` overlay")
+    ov_add.add_argument("-w", "--work", required=True)
+    ov_add.add_argument("--page", required=True, help="Target page stem")
+    ov_add.add_argument("--kind", required=True, choices=["patch", "text_box"])
+    ov_add.add_argument("--bbox", required=True, help="Target region `x1,y1,x2,y2`")
+    ov_add.add_argument("--id", default=None, help="Optional unique overlay id")
+    ov_add.add_argument("--image", default=None, help="Patch image path (for --kind patch)")
+    ov_add.add_argument("--from-final", action="store_true", help="Snapshot `--bbox` crop from existing final image in 熟肉")
+    ov_add.add_argument("--final-dir", default="", help="Optional final delivery folder for --from-final")
+    ov_add.add_argument("--mask", default=None, help="Optional grayscale blend mask PNG (for --kind patch)")
+    ov_add.add_argument("--feather", type=int, default=4, help="Edge feathering width in px (default: 4)")
+    ov_add.add_argument("--opacity", type=float, default=1.0, help="Patch opacity 0.0-1.0 (default: 1.0)")
+    ov_add.add_argument("--text", default="", help="Text content (for --kind text_box; use \\n for multi-line)")
+    ov_add.add_argument("--direction", default="h", choices=["h", "v"], help="Text direction for text_box")
+    ov_add.add_argument("--style", default="narration", choices=sorted(VALID_STYLES), help="Font style for text_box")
+    ov_add.add_argument("--font-size", type=int, default=None, help="Explicit font size in px (default: auto-fit)")
+    ov_add.add_argument("--ink-color", default="#141414", help="Text ink color (hex or r,g,b)")
+    ov_add.add_argument("--bg-color", default="", help="Optional box background color (hex/#RRGGBBAA or r,g,b,a)")
+    ov_add.add_argument("--border-color", default="", help="Optional border color")
+    ov_add.add_argument("--border-width", type=int, default=0, help="Border width in px")
+    ov_add.add_argument("--stroke-color", default="", help="Optional text outline color")
+    ov_add.add_argument("--stroke-width", type=int, default=0, help="Text outline width in px")
+    ov_add.add_argument("--padding", type=int, default=4, help="Inner box padding in px")
+    ov_add.add_argument("--align", default="center", choices=["center", "left", "right"])
+    ov_add.add_argument("--z-order", type=int, default=10, help="Composite stacking order (lower first)")
+    ov_add.add_argument("--note", default="", help="Optional description")
+
+    ov_rm = ov_sub.add_parser("remove", help="Remove overlay entry by --id and/or --page")
+    ov_rm.add_argument("-w", "--work", required=True)
+    ov_rm.add_argument("--id", default=None)
+    ov_rm.add_argument("--page", default=None)
+    ov_rm.add_argument("--delete-files", action="store_true", help="Also delete stored patch/mask files under `<work>/overlays/`")
+
+    ov_apply = ov_sub.add_parser("apply", help="Replay registered overlays onto rendered images standalone")
+    ov_apply.add_argument("-w", "--work", required=True)
+    ov_apply.add_argument("-o", "--output", required=True, help="Render output dir (or direct final image dir)")
+    ov_apply.add_argument("--pages", nargs="*", default=None)
+    ov_apply.add_argument("--final-dir", default="")
+
+    p10 = sub.add_parser("redraw", help="Localized diffusion redraw (Gemini/OpenAI API or two-phase Agent tool) -> overlays.json")
+    p10.add_argument("-w", "--work", required=True, help="Working directory")
+    p10.add_argument("--page", default=None, help="Target page stem (optional when --crop-meta is provided)")
+    p10.add_argument("--bbox", default=None, help="Target region `x1,y1,x2,y2` (optional when --crop-meta is provided)")
+    p10.add_argument("--pad", type=int, default=None, help="Context padding in px around bbox (default: 48)")
+    p10.add_argument("--source", default="raw", choices=["raw", "final", "clean"], help="Source image layer to crop from (default: raw)")
+    p10.add_argument("--source-image", default=None, help="Optional explicit source page image path")
+    p10.add_argument("--final-dir", default="", help="Optional final delivery folder")
+    p10.add_argument("--mask", default=None, help="Optional grayscale mask PNG (white=edit/blend, black=preserve)")
+    p10.add_argument("--export-crop", default=None, help="Phase 1 (Agent-tool mode): export padded crop + mask + .meta.json")
+    p10.add_argument("--apply-image", default=None, help="Phase 2 (Agent-tool mode): register & blend an image generated by Agent tool")
+    p10.add_argument("--crop-meta", default=None, help="Path to `.meta.json` produced by `--export-crop`")
+    p10.add_argument("--input-is-bbox", action="store_true", help="Treat `--apply-image` as unpadded bbox size directly")
+    p10.add_argument("--prompt", default=None, help="Diffusion redraw instruction (required for direct API mode)")
+    p10.add_argument("--provider", default="gemini", choices=["gemini", "gemini-cli", "openai"], help="Direct API provider (default: gemini)")
+    p10.add_argument("--model", default=None, help="Model override (default: gemini-nano-banana-3 / gpt-image-1)")
+    p10.add_argument("--api-key", default=None, help="API key override (default: GEMINI_API_KEY / GOOGLE_API_KEY / OPENAI_API_KEY)")
+    p10.add_argument("--image-size", default="2K", choices=["1K", "2K", "4K"], help="Gemini output resolution (default: 2K)")
+    p10.add_argument("--id", default=None, help="Optional unique overlay id")
+    p10.add_argument("--feather", type=int, default=4, help="Blend edge feathering in px (default: 4)")
+    p10.add_argument("--opacity", type=float, default=1.0, help="Overlay opacity 0.0-1.0")
+    p10.add_argument("--z-order", type=int, default=10, help="Overlay stacking order")
+    p10.add_argument("--note", default="", help="Optional note recorded in overlays.json")
+    p10.add_argument("--apply-to", default=None, help="Composite immediately onto this render_out dir or PNG path")
+    p10.add_argument("--no-apply", action="store_true", help="Only register in overlays.json without modifying render_out/final")
 
     args = parser.parse_args()
     dispatch = {
@@ -1879,6 +2994,9 @@ def main() -> None:
         "qa": cmd_qa,
         "crop": cmd_crop,
         "finalize": cmd_finalize,
+        "scan": cmd_scan,
+        "overlay": cmd_overlay,
+        "redraw": cmd_redraw,
     }
     dispatch[args.cmd](args)
 
